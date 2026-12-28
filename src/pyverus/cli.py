@@ -11,6 +11,7 @@ import sys
 import time
 from pathlib import Path
 
+from . import __version__
 from .frontend import Builtin, FuncInfo, Module
 from .runtime import Eraser
 from .solve import Diagnostic, Result, unsupported, verify_function
@@ -95,10 +96,11 @@ def cmd_check(a):
     if a.json:
         print(json.dumps({"ok": code == 0, "file_errors": [dataclasses.asdict(d) for d in file_diags], "functions": [dataclasses.asdict(r) for r in results]}, indent=1))
         return code
-    for d in file_diags:
-        print(render(d) + "\n")
-    for r in results:
-        for d in r.diagnostics:
+    for d in [*file_diags, *(d for r in results for d in r.diagnostics)]:
+        if a.short:
+            clause = f" [clause on line {d.note[2]}: {d.note[5].strip()}]" if d.note else ""
+            print(f"{d.path}:{d.line}:{d.col + 1}: {'warning' if d.kind == 'warning' else 'error'}: {d.msg}{clause}")
+        else:
             print(render(d) + "\n")
     if a.verbose:
         for r in results:
@@ -118,6 +120,21 @@ def cmd_check(a):
         print("note: no functions decorated with @verify, @spec or @proof were found")
     print(paint(f"verification results: {n} verified, {errs} errors", "green" if code == 0 else "red") + f" ({time.time() - start:.1f}s)")
     return code
+
+
+def cmd_watch(a):
+    """Verify, then again each time one of the files is saved."""
+    stamp = lambda: [os.stat(p).st_mtime_ns if os.path.exists(p) else 0 for p in a.files]
+    try:
+        while True:
+            seen = stamp()
+            print(f"pyverus: checking {', '.join(a.files)}", flush=True)
+            cmd_check(a)
+            print("pyverus: waiting for changes (Ctrl-C to stop)", flush=True)
+            while stamp() == seen:
+                time.sleep(0.4)
+    except KeyboardInterrupt:
+        return 0
 
 
 def cmd_erase(a):
@@ -155,6 +172,7 @@ def cmd_erase(a):
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog="pyverus", description="Prove that Python functions meet their contracts.")
+    p.add_argument("--version", action="version", version=f"pyverus {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("check", help="verify the decorated functions in some files")
     c.add_argument("files", nargs="+")
@@ -164,7 +182,9 @@ def main(argv=None):
     c.add_argument("-v", "--verbose", action="store_true", help="list every function")
     c.add_argument("--json", action="store_true", help="machine-readable output")
     c.add_argument("--log-smt", metavar="DIR", help="write each query to Z3 as an .smt2 file")
-    c.set_defaults(run=cmd_check)
+    c.add_argument("--short", action="store_true", help="one line per problem, for editors")
+    c.add_argument("-w", "--watch", action="store_true", help="verify again whenever a file is saved")
+    c.set_defaults(run=lambda a: cmd_watch(a) if a.watch else cmd_check(a))
     e = sub.add_parser("erase", help="print the file as plain Python, without any annotations")
     e.add_argument("file")
     e.add_argument("-o", "--output")

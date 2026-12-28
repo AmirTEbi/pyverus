@@ -1,0 +1,31 @@
+{
+  // Terminal > Run Task. Problems then appear underlined in the editor and in the Problems panel.
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "pyverus: check this file",
+      "type": "shell",
+      "command": "source env.sh && pyverus check --short '${file}'",
+      "options": { "cwd": "${workspaceFolder}", "shell": { "executable": "bash", "args": ["-c"] } },
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": {
+        "owner": "pyverus",
+        "fileLocation": "absolute",
+        "pattern": { "regexp": "^(.+?):(\\d+):(\\d+): (error|warning): (.*)$", "file": 1, "line": 2, "column": 3, "severity": 4, "message": 5 }
+      }
+    },
+    {
+      "label": "pyverus: watch this file",
+      "type": "shell",
+      "command": "source env.sh && pyverus check --short --watch '${file}'",
+      "options": { "cwd": "${workspaceFolder}", "shell": { "executable": "bash", "args": ["-c"] } },
+      "isBackground": true,
+      "problemMatcher": {
+        "owner": "pyverus",
+        "fileLocation": "absolute",
+        "pattern": { "regexp": "^(.+?):(\\d+):(\\d+): (error|warning): (.*)$", "file": 1, "line": 2, "column": 3, "severity": 4, "message": 5 },
+        "background": { "activeOnStart": true, "beginsPattern": "^pyverus: checking", "endsPattern": "^pyverus: waiting" }
+      }
+    }
+  ]
+}

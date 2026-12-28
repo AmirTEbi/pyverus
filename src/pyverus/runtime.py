@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import functools
 import linecache
+import os
 
 GHOST_STATEMENTS = {
     "requires", "ensures", "invariant", "decreases", "modifies", "raises",
@@ -124,7 +125,7 @@ def _erase(fn):
     functools.update_wrapper(new, fn)
     del new.__wrapped__
     new.__defaults__, new.__kwdefaults__ = fn.__defaults__, fn.__kwdefaults__
-    return new
+    return new, kind
 
 
 def verify(fn=None, *, partial=False):
@@ -133,12 +134,112 @@ def verify(fn=None, *, partial=False):
     `partial=True` skips the termination proof (the function may run forever)."""
     if fn is None:
         return lambda f: verify(f, partial=partial)
-    return _erase(fn)
+    return _executable(fn, check_result=False)
 
 
 def trusted(fn):
     """Marks an executable function whose contract is *believed*, not proved."""
-    return _erase(fn)
+    return _executable(fn, check_result=True)
+
+
+# ---------------------------------------------------------------- optional run-time checks
+
+
+class ContractError(AssertionError):
+    """Raised only when PYVERUS_CHECK=1: unproved code broke a contract."""
+
+
+def _executable(fn, check_result):
+    new, kind = _erase(fn)
+    if os.environ.get("PYVERUS_CHECK", "0") in ("", "0"):
+        return new
+    return _with_checks(new, fn, kind, check_result)
+
+
+def _clauses(e):
+    return [c for v in e.values for c in _clauses(v)] if isinstance(e, ast.BoolOp) and isinstance(e.op, ast.And) else [e]
+
+
+def _fits(v, t):
+    """Does the value have the annotated type? Unknown kinds of annotation are accepted."""
+    import dataclasses
+    import types
+    import typing
+
+    origin, args = typing.get_origin(t), typing.get_args(t)
+    if t is None or t is type(None):
+        return v is None
+    if t is int:
+        return type(v) in (int, bool)
+    if t in (bool, str):
+        return type(v) is t
+    if origin in (typing.Union, types.UnionType):
+        return any(_fits(v, a) for a in args)
+    if origin in (list, set):
+        return type(v) is origin and all(_fits(x, args[0]) for x in v)
+    if origin is dict:
+        return type(v) is dict and all(_fits(k, args[0]) and _fits(x, args[1]) for k, x in v.items())
+    if origin is tuple:
+        return type(v) is tuple and len(v) == len(args) and all(map(_fits, v, args))
+    if isinstance(t, type) and dataclasses.is_dataclass(t):
+        return type(v) is t
+    return True
+
+
+def _with_checks(new, fn, kind, check_result):
+    """Check argument types and `requires` on entry and, for @trusted functions, the promised
+    result. Clauses that only the verifier understands (forall, old, @spec...) are skipped."""
+    import inspect
+    import typing
+
+    node = next(n for n in ast.walk(_parse(fn.__code__.co_filename)) if isinstance(n, ast.FunctionDef) and n.name == fn.__name__
+                and fn.__code__.co_firstlineno in (n.lineno, *(d.lineno for d in n.decorator_list)))
+    g, sig = fn.__globals__, inspect.signature(fn)
+    params = ", ".join(sig.parameters)
+    ghost = lambda e: any(isinstance(n, ast.Name) and kind(n.id) for n in ast.walk(e)) or any(
+        isinstance(n, ast.Attribute) and any(getattr(getattr(c, n.attr, None), "__pyverus_ghost__", None) for c in g.values() if isinstance(c, type)) for n in ast.walk(e))
+    found = {"requires": [], "ensures": []}
+    for s in node.body:
+        if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) and isinstance(s.value.func, ast.Name) and kind(s.value.func.id) in found:
+            for a in s.value.args:
+                lam = isinstance(a, ast.Lambda)
+                for c in _clauses(a.body if lam else a):
+                    if not ghost(c):
+                        text = ast.unparse(c)
+                        res = a.args.args[0].arg if lam else "_result"
+                        head = params if kind(s.value.func.id) == "requires" else f"{res}{', ' if params else ''}{params}"
+                        # a result named like a parameter hides it, exactly as in the contract
+                        if res not in sig.parameters:
+                            found[kind(s.value.func.id)].append((text, eval(f"lambda {head}: ({text})", g)))
+    name = fn.__qualname__
+    hints: dict = {}
+
+    @functools.wraps(new)
+    def checked(*a, **k):
+        if not hints:
+            try:
+                hints.update(typing.get_type_hints(fn))
+            except Exception:  # annotations that cannot be evaluated at run time
+                hints[""] = None
+        b = sig.bind(*a, **k)
+        b.apply_defaults()
+        for p, v in b.arguments.items():
+            if p in hints and not _fits(v, hints[p]):
+                raise ContractError(f"{name}: argument {p}={v!r} is not a {fn.__annotations__[p]}")
+        vals = list(b.arguments.values())
+        for text, test in found["requires"]:
+            if not test(*vals):
+                raise ContractError(f"{name}: the caller broke `requires({text})`")
+        r = new(*a, **k)
+        if check_result:
+            if "return" in hints and not _fits(r, hints["return"]):
+                raise ContractError(f"{name}: @trusted function returned {r!r}, which is not a {fn.__annotations__['return']}")
+            for text, test in found["ensures"]:
+                if not test(r, *vals):
+                    raise ContractError(f"{name}: @trusted function broke its promise `ensures({text})`")
+        return r
+
+    return checked
 
 
 def _ghost_function(fn, mode):

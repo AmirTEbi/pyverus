@@ -707,7 +707,9 @@ class Verifier:
                 self.err(n, f"slicing a list of mutable {v.ty.elem} would create aliases of the elements")
             lo = num(0) if s.lower is None else self.index(v, s.lower)
             hi = ln if s.upper is None else self.index(v, s.upper)
-            self.need(z3.And(0 <= lo, lo <= hi, hi <= ln), "slice bounds may be out of range (pyverus requires 0 <= start <= stop <= len)", n)
+            for bound, term in ((s.lower, lo), (s.upper, hi)):
+                if bound is not None and int_literal(bound) is None:
+                    self.need(0 <= term, "this slice bound may be negative, and Python would then count from the end", bound)
             return V(t.slice(v.term, lo, hi), v.ty)
         i = self.index(v, n.slice)
         self.need(z3.And(0 <= i, i < ln), "index may be out of range (pyverus requires 0 <= index < len)", n)
@@ -836,8 +838,8 @@ class Verifier:
 
     def ev_ListComp(self, n, want):
         g = n.generators[0]
-        if len(n.generators) != 1 or g.ifs:
-            self.err(n, "list comprehensions with several `for` parts or an `if` are not supported; write a loop with an invariant")
+        if len(n.generators) != 1:
+            self.err(n, "list comprehensions with several `for` parts are not supported; write a loop with an invariant")
         want = self._want(want, ListT)
         it = self.iterate(g.iter)
         if it.kind != "seq":
@@ -847,17 +849,39 @@ class Verifier:
         size = it.hn if z3.is_int_value(it.h0) and it.h0.as_long() == 0 else it.hn - it.h0
         guard = z3.And(0 <= i, i < size)
         with self.bound(self.destructure(g.target, it.at(h))), self.under(guard):
-            e = self.ev_as(n.elt, want.elem) if want else self.ev(n.elt)
+            conds = []
+            for c in g.ifs:
+                with self.under(*conds):
+                    conds.append(self.cond(c))
+            with self.under(*conds):
+                e = self.ev_as(n.elt, want.elem) if want else self.ev(n.elt)
             if has_unknown(e.ty):
                 self.err(n.elt, "cannot tell the element type; assign to an annotated variable")
             if not self.ghost and e.place and self.mutable(e.ty):
                 self.err(n.elt, "this list would share mutable elements with its source; copy each element")
         ty = ListT(e.ty)
         r, t = self.fresh("comp", ty, n), self.w.th(ty)
+        if g.ifs:
+            self.filtered(t, r, i, size, guard, And(*conds), e.term, it.trig and it.trig(h))
+            return V(r, ty)
         self.assume(t.len(r) == size)
         pats = [t.idx(r, i)] + ([it.trig(h)] if it.trig else [])
         self.assume(z3.ForAll([i], z3.Implies(guard, t.idx(r, i) == e.term), patterns=pats))
         return V(r, ty)
+
+    def filtered(self, t, r, i, size, guard, keep, elem, trig):
+        """[elem for ... if keep]: `src` says which source position each result came from (in
+        increasing order), `dst` where each kept source position went."""
+        I = z3.IntSort()
+        src, dst = z3.Function(str(self.raw("src", INT)), I, I), z3.Function(str(self.raw("dst", INT)), I, I)
+        j, m = self.raw("j", INT), t.len(r)
+        at = lambda e: z3.substitute(e, (i, src(j)))
+        inside = z3.And(0 <= j, j < m)
+        self.assume(z3.If(size > 0, m <= size, m == 0))
+        self.assume(z3.ForAll([j], z3.Implies(inside, z3.And(at(guard), at(keep), t.idx(r, j) == at(elem))), patterns=[t.idx(r, j), src(j)]))
+        self.assume(z3.ForAll([i, j], z3.Implies(z3.And(0 <= i, i < j, j < m), src(i) < src(j)), patterns=[z3.MultiPattern(src(i), src(j))]))
+        pats = [dst(i)] + ([trig] if trig is not None else [p for p in pick_triggers([i], keep)])
+        self.assume(z3.ForAll([i], z3.Implies(z3.And(guard, keep), z3.And(0 <= dst(i), dst(i) < m, src(dst(i)) == i)), patterns=pats))
 
     def destructure(self, target, s):
         """Match a loop target against an element structure -> [(name, V)]"""
@@ -1071,7 +1095,14 @@ class Verifier:
                 return
             if self.mutable(a):
                 self.err(node, f"type parameter {p} can only stand for immutable types, not {a}")
+            if isinstance(a, UnionT) or a == NONE:
+                self.err(node, f"type parameter {p} cannot stand for {a}: generic code assumes that a {p} is never None")
             m[p.name] = self.join_types(m[p.name], a, node) if p.name in m else a
+        elif isinstance(p, UnionT):  # T | None, or a union of concrete types
+            rest = [x for x in (a.members if isinstance(a, UnionT) else (a,)) if x != NONE]
+            for x in p.members:
+                if has_var(x) and len(rest) == 1:
+                    self.unify(x, rest[0], m, node)
         elif isinstance(a, UnionT) and not isinstance(p, UnionT):
             for x in a.members:
                 if type(x) is type(p):

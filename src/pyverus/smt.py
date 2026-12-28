@@ -316,9 +316,15 @@ class World:
         # slice
         rng = A(0 <= a, a <= b, b <= ln(s))
         ax("slice len", [s, a, b], Implies(rng, ln(slc(s, a, b)) == b - a), slc(s, a, b))
-        ax("slice idx", [s, a, b, i], Implies(A(rng, 0 <= i, i < b - a), idx(slc(s, a, b), i) == idx(s, a + i)), idx(slc(s, a, b), i))
-        ax("slice idx back", [s, a, b, j], Implies(A(rng, a <= j, j < b), idx(slc(s, a, b), j - a) == idx(s, j)), MP(slc(s, a, b), idx(s, j)))
-        ax("slice all", [s, a, b], Implies(A(a == 0, b == ln(s)), slc(s, a, b) == s), slc(s, a, b))
+        # Outside that range Python shortens the slice; bounds below zero count as zero here
+        # (vcgen turns literal negative bounds into len - k, and forbids other negative ones).
+        lo, hi = If(a < 0, 0, a), If(b > ln(s), ln(s), b)
+        ax("slice len clamped", [s, a, b], Implies(z3.Not(rng), ln(slc(s, a, b)) == If(lo < hi, hi - lo, 0)), slc(s, a, b))
+        ax("slice idx", [s, a, b, i], Implies(A(0 <= a, 0 <= i, i < ln(slc(s, a, b))), idx(slc(s, a, b), i) == idx(s, a + i)), idx(slc(s, a, b), i))
+        ax("slice idx neg", [s, a, b, i], Implies(A(a < 0, 0 <= i, i < ln(slc(s, a, b))), idx(slc(s, a, b), i) == idx(s, i)), idx(slc(s, a, b), i))
+        ax("slice idx back", [s, a, b, j], Implies(A(0 <= a, a <= j, j < b, j < ln(s)), idx(slc(s, a, b), j - a) == idx(s, j)), MP(slc(s, a, b), idx(s, j)))
+        ax("slice idx back neg", [s, a, b, j], Implies(A(a < 0, 0 <= j, j < b, j < ln(s)), idx(slc(s, a, b), j) == idx(s, j)), MP(slc(s, a, b), idx(s, j)))
+        ax("slice all", [s, a, b], Implies(A(a <= 0, b >= ln(s)), slc(s, a, b) == s), slc(s, a, b))
         ax("slice slice", [s, a, b, c, d], Implies(A(rng, 0 <= c, c <= d, d <= b - a), slc(slc(s, a, b), c, d) == slc(s, a + c, a + d)), slc(slc(s, a, b), c, d))
         ax("slice push", [s, x, a, b], Implies(rng, slc(push(s, x), a, b) == slc(s, a, b)), slc(push(s, x), a, b))
         ax("slice upd", [s, i, x, a, b], Implies(A(rng, z3.Or(i < a, i >= b)), slc(upd(s, i, x), a, b) == slc(s, a, b)), slc(upd(s, i, x), a, b))

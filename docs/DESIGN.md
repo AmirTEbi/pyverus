@@ -51,7 +51,7 @@ A result of "verified" means the contract holds, provided that:
 
 1. pyverus itself is correct, including the axioms in `smt.py`, and so is Z3.
 2. Functions marked `@trusted` meet their contracts, and every `assume` is true. Both are listed in the output.
-3. Unverified code that calls verified functions respects their contracts: the annotated types, the `requires` clauses, and no aliasing between arguments. Nothing checks this at run time.
+3. Unverified code that calls verified functions respects their contracts: the annotated types, the `requires` clauses, and no aliasing between arguments. `PYVERUS_CHECK=1` checks the types and the `requires` clauses that can be executed, but not aliasing.
 4. Nobody replaces functions or classes at run time (monkeypatching).
 5. The program does not run out of memory or stack. Python's recursion limit is not modelled.
 
@@ -61,7 +61,7 @@ pyverus is a young tool and has not been reviewed by verification experts. Do no
 
 | Suite | Question |
 |---|---|
-| `test_rejects.py` | Are 101 wrong, unsafe or unsupported programs rejected, for the right reason? |
+| `test_rejects.py` | Are more than 100 wrong, unsafe or unsupported programs rejected, for the right reason? |
 | `test_axioms.py` | Is each axiom for lists, strings, dicts and sets true of random real Python values? |
 | `test_differential.py` | On random programs, does the verifier ever contradict CPython? |
 | `test_consistency.py` | Do the known facts ever prove `False`, which would make every proof worthless? |
@@ -72,12 +72,12 @@ pyverus is a young tool and has not been reviewed by verification experts. Do no
 
 ## Known gaps, and possible next steps
 
-- Generic classes, `Optional[T]` for a type parameter `T`, inheritance.
+- Generic classes, inheritance.
 - `try`/`except`; sorting with a key; sorting anything but `list[int]`; string ordering.
-- Comprehensions with `if`.
+- Set and dict comprehensions.
 - Concrete results of `sort()` are often not proved, although the general facts (sorted, same items) are.
 - `float`: this would need either real-number approximations, which are unsound, or Z3's slow exact floats.
-- Editor integration. `pyverus check --json` has what a VS Code extension would need.
+- A real editor extension that shows counterexamples; the VS Code tasks show only messages.
 
 ## Related work
 

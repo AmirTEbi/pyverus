@@ -93,8 +93,8 @@ def make_union(members) -> Ty:
         raise ValueError(
             f"union {' | '.join(map(str, flat))}: at most one member may be something other than None or a dataclass"
         )
-    if any(isinstance(x, VarT) for x in flat):
-        raise ValueError("a type parameter cannot be a union member (it could itself be None)")
+    if any(isinstance(x, VarT) for x in flat) and any(isinstance(x, ClassT) for x in flat):
+        raise ValueError("a type parameter can only be combined with None (it could itself be one of these classes)")
     return UnionT(tuple(sorted(flat, key=str)))
 
 

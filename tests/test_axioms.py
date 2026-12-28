@@ -52,13 +52,12 @@ class Model:
         junk = lambda: self.unspecified((name, *a), ret)
         at = lambda s, i: s[i] if 0 <= i < len(s) else junk()
         d = lambda m: dict(m)
-        ok = lambda s, i, j: 0 <= i <= j <= len(s)
         return {
             "len": lambda: len(a[0]), "idx": lambda: at(*a), "empty": lambda: (),
             "push": lambda: a[0] + (a[1],),
             "upd": lambda: a[0][: a[1]] + (a[2],) + a[0][a[1] + 1:] if 0 <= a[1] < len(a[0]) else self.same_len(name, a),
             "cat": lambda: a[0] + a[1],
-            "slice": lambda: a[0][a[1]: a[2]] if ok(*a) else junk(),
+            "slice": lambda: a[0][max(a[1], 0): max(a[2], 0)],
             "ext_eq": lambda: a[0] == a[1], "ext_eq_d": lambda: a[0] == a[1], "ext_eq_s": lambda: a[0] == a[1],
             "has": lambda: a[1] in a[0], "pos": lambda: a[0].index(a[1]) if a[1] in a[0] else junk(),
             "count": lambda: a[0].count(a[1]), "repeat": lambda: (a[0],) * a[1],

@@ -145,12 +145,25 @@ Try them in this order.
 ## 8. Differences from ordinary Python
 
 - `xs[i]` needs `0 <= i < len(xs)`. A negative position is allowed only as a literal, such as `xs[-1]`.
-- Slices need `0 <= start <= stop <= len`. Python quietly shortens a slice that is too long; pyverus asks you to rule it out.
+- Slices past the end are shortened, as in Python. A computed bound, as in `xs[:n]`, must not be negative. Inside contracts a negative computed bound counts as 0.
 - A loop variable cannot be used after its loop.
 - Calls that change something (`xs.pop()`) must be a statement of their own or `x = xs.pop()`.
 - `raises(ValueError, condition)` states when a function may raise. Callers must show that the condition is false.
 - Inside contracts nothing is checked for crashes: an out-of-range `xs[i]` there is just an unknown value. Write the bounds in, as in `implies(0 <= i < len(xs), ...)`.
 
-## 9. Where to start
+## 9. Using verified functions from ordinary code
+
+pyverus checks calls between verified functions. It cannot see calls from other code, such as a notebook or a script. There, a proof only helps if the caller respects `requires` and the types.
+
+Set `PYVERUS_CHECK=1` to check this while the program runs:
+
+```
+$ PYVERUS_CHECK=1 python my_script.py
+pyverus.runtime.ContractError: max_of: the caller broke `requires(len(xs) > 0)`
+```
+
+It also checks that `@trusted` functions keep their promises. Clauses that only the verifier understands, such as `forall` and `@spec` functions, are skipped. It is off by default because it takes time.
+
+## 10. Where to start
 
 Work through `examples/` in order. For practice, delete an invariant from `02_search_and_sort.py` and see what the error says, then try to write it back yourself.

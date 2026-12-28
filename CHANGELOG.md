@@ -1,0 +1,22 @@
+# Changelog
+
+Versions follow [semantic versioning](https://semver.org). Before 1.0, a new minor version may change what is accepted. A fix for accepting a *wrong* program is always listed under **Soundness**.
+
+## 0.2.0 - 2026-12-28
+
+### Added
+- Slices behave as in Python when they run past the end: `xs[:3]` works on a shorter list.
+- List comprehensions with `if`.
+- `T | None` in generic functions.
+- `PYVERUS_CHECK=1` checks, at run time, argument types and `requires` when functions are called, and the promises of `@trusted` functions.
+- `pyverus check --watch`, `pyverus check --short`, `pyverus --version`, `python -m pyverus`.
+- VS Code tasks that show errors in the editor.
+- MIT licence, automatic tests and releases on GitHub.
+
+### Changed
+- A computed slice bound must be shown to be non-negative; the other slice bound requirements are gone.
+- A type parameter can no longer stand for a type that includes `None`.
+
+## 0.1.0 - 2026-12-28
+
+First version: contracts, loop invariants, termination, `@spec` and `@proof` functions, ownership checking, dataclasses, unions, `match`, lists, dicts, sets and strings.

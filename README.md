@@ -33,9 +33,13 @@ pyverus check -f max_of examples/01_basics.py  # one function
 pyverus erase examples/01_basics.py            # print it without annotations
 ```
 
-`--json` gives machine-readable output, `-t` sets the time limit per proof step and `--log-smt DIR` saves the queries sent to Z3. The exit code is 0 only if everything was proved.
+`--watch` checks again each time you save. `--short` prints one line per problem, for editors. `--json` gives machine-readable output, `-t` sets the time limit per proof step and `--log-smt DIR` saves the queries sent to Z3. The exit code is 0 only if everything was proved.
 
 Fresh install: `source env.sh && uv python install 3.12 && uv sync --managed-python`, then `source env.sh` again.
+
+**In VS Code or code-server:** open this folder and choose *Terminal > Run Task > pyverus: watch this file*. Problems are underlined as you save.
+
+**Calling verified code from ordinary code:** run with `PYVERUS_CHECK=1` to check the arguments at run time, for example `PYVERUS_CHECK=1 python my_script.py`.
 
 ## Read next
 
@@ -48,13 +52,15 @@ Fresh install: `source env.sh && uv python install 3.12 && uv sync --managed-pyt
 | | |
 |---|---|
 | Types | `int`, `bool`, `str`, `None`, `list`, `dict`, `set`, fixed-size `tuple`, `@dataclass` (frozen or not), unions such as `A \| B \| None`, type parameters `[T]` |
-| Code | `if`, `while`, `for` (also `enumerate`, `zip`, `reversed`, `.items()`), `match`, `break`/`continue`/`else`, recursion, methods, simple comprehensions, `raise` |
+| Code | `if`, `while`, `for` (also `enumerate`, `zip`, `reversed`, `.items()`), `match`, `break`/`continue`/`else`, recursion, methods, list comprehensions with one `for`, `raise` |
 | Proofs | pre- and postconditions, loop invariants, termination, `@spec` functions, `@proof` lemmas, quantifiers, `old(...)`, `choose`, nonlinear arithmetic |
 
 **Not supported:** `float`, NumPy/pandas, `try`/`except`, inheritance, closures, generators, `async`, I/O, threads. pyverus rejects these with a message instead of guessing. Code that needs them can be wrapped in a `@trusted` function, whose contract is believed without proof.
 
-## Tests
+## Development
 
-```bash
-pytest -q -n 4
-```
+`pytest -q -n 4` runs the tests. See [CONTRIBUTING.md](CONTRIBUTING.md) for the rules and how to make a release, and [CHANGELOG.md](CHANGELOG.md) for what changed.
+
+## Licence
+
+[MIT](LICENSE)

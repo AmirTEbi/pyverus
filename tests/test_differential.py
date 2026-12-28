@@ -52,7 +52,7 @@ class Gen:
     def list_(self):
         r, e = self.r, lambda: self.int_(1)
         return r.choice([
-            lambda: f"xs + [{e()}]", lambda: f"[{e()}, {e()}]", lambda: "xs[1:]", lambda: "xs[:-1]", lambda: "xs[:2] + xs[2:]", lambda: "xs.copy()",
+            lambda: f"xs + [{e()}]", lambda: f"[{e()}, {e()}]", lambda: "xs[1:]", lambda: "xs[:-1]", lambda: "xs[-2:]", lambda: "xs[1:9]", lambda: "xs[:abs(a)]", lambda: "xs[abs(b):]", lambda: f"[x for x in xs if x > {self.lit()}]", lambda: f"[x * 2 for x in xs if x != a]", lambda: "[i for i in range(4) if i % 2 == 0]", lambda: "xs[:2] + xs[2:]", lambda: "xs.copy()",
             lambda: f"[x + {self.lit()} for x in xs]", lambda: f"[{e()}] * 3", lambda: "sorted(xs)", lambda: "[i * i for i in range(3)]",
             lambda: "[i for i in range(1, 4)]", lambda: "list(range(5, 0, -2))",
         ])()  # fmt: skip
@@ -159,7 +159,7 @@ def one(seed, tmp_path):
 def test_agrees_with_cpython(batch, tmp_path):
     out = [one(batch * 1000 + i, tmp_path) for i in range(PER_BATCH)]
     good, bad = out.count("proved"), [x for x in out if x.startswith("unproved")]
-    # Rejecting more than Python does is allowed (e.g. xs[i] with negative i), but should be the exception.
+    # Rejecting more than Python does is allowed (e.g. xs[i] with a computed negative i), but should be the exception.
     assert len(bad) <= max(3, good), "\n\n".join(bad)
 
 

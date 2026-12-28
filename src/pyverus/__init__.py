@@ -1,5 +1,5 @@
-from .runtime import STUBS as _STUBS, proof, spec, trusted, verify
+from .runtime import STUBS as _STUBS, ContractError, proof, spec, trusted, verify
 
 globals().update(_STUBS)
 __all__ = ["verify", "spec", "proof", "trusted", *_STUBS]
-__version__ = "0.1.0"
+__version__ = "0.2.0"  # the only place where the version is set
