@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import builtins
 from dataclasses import dataclass, field
+from dataclasses import replace as dataclass_replace
 from pathlib import Path
 
 from . import runtime
@@ -43,6 +44,29 @@ class Alias:
 @dataclass
 class Opaque:
     why: str
+
+
+@dataclass(frozen=True)
+class Exc:
+    """An exception class. `exact` is False if the object may belong to a subclass."""
+
+    name: str
+    ancestors: frozenset  # includes the class itself
+    exact: bool = True
+
+    def under(self, other):
+        return other.name in self.ancestors
+
+    @property
+    def short(self):
+        return self.name.split(":")[-1]
+
+
+def builtin_exception(name) -> Exc | None:
+    c = getattr(builtins, name, None)
+    if isinstance(c, type) and issubclass(c, BaseException):
+        return Exc(c.__name__, frozenset(b.__name__ for b in c.__mro__ if b is not object))
+    return None
 
 
 @dataclass
@@ -277,6 +301,13 @@ class Module:
         return f
 
     def _class(self, s):
+        if not s.decorator_list and len(s.bases) == 1 and not s.keywords and isinstance(s.bases[0], ast.Name):
+            base = self.exception(s.bases[0].id)
+            if base:
+                if not all(is_docstring(b) or isinstance(b, ast.Pass) for b in s.body):
+                    return Opaque("an exception class may only contain a docstring or `pass`")
+                name = f"{self.name}:{s.name}"
+                return Exc(name, base.ancestors | {name})
         names = [self._deco(d) for d in s.decorator_list]
         if len(names) != 1 or names[0][0] != "py:dataclass":
             return Opaque("only classes decorated with @dataclass are supported")
@@ -371,7 +402,10 @@ class Module:
             elif kind == "raises":
                 if len(call.args) != 2 or not isinstance(call.args[0], ast.Name):
                     raise Unsupported(call, "write raises(ExceptionName, condition)")
-                f.raises.append((call.args[0].id, call.args[1]))
+                exc = self.exception(call.args[0].id)
+                if exc is None:
+                    raise Unsupported(call.args[0], f"`{call.args[0].id}` is not an exception class pyverus knows")
+                f.raises.append((dataclass_replace(exc, exact=False), call.args[1]))
             else:
                 if f.mode != "exec":
                     raise Unsupported(call, "only executable functions can modify their arguments")
@@ -494,6 +528,10 @@ class Module:
         for f in self.functions:
             f.scc = frozenset(k for k in r[f.key] if f.key in r.get(k, ()))
             f.recursive = f.key in r[f.key]
+
+    def exception(self, name) -> Exc | None:
+        x = self.lookup(name)
+        return x if isinstance(x, Exc) else builtin_exception(name) if isinstance(x, Builtin) and x.name == f"py:{name}" else None
 
     def lookup(self, name):
         if name in self.scope:

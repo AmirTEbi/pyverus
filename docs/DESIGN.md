@@ -43,17 +43,22 @@ With these rules a mutable object can be modelled as a plain value, without a mo
 
 **Dict order.** `for k in d` visits keys in an unknown order. This is weaker than Python, which promises insertion order, but safe.
 
-**Exceptions** are something to rule out, not a form of control flow.
+**Exceptions** that nobody catches must be ruled out or declared with `raises`. Inside `try`, an operation that can fail splits the analysis in two: one state goes on, the other goes to the handler with everything that was changed up to that point. Points that need care:
+
+- The condition for raising must be exact. `xs[i]` with a negative `i` is refused by pyverus but works in Python, so it never leads to `except IndexError`.
+- If a called function raises, the arguments it modifies are unknown in the handler, because it may have stopped halfway. Its `ensures` clauses hold only when it returns.
+- A function with `raises(LookupError, ...)` may raise a subclass, so `except KeyError` may or may not catch it. Both are considered.
+- A handler never excuses a broken `requires`, a failed proof or a possible `None`.
 
 ## What you have to trust
 
 A result of "verified" means the contract holds, provided that:
 
 1. pyverus itself is correct, including the axioms in `smt.py`, and so is Z3.
-2. Functions marked `@trusted` meet their contracts, and every `assume` is true. Both are listed in the output.
+2. Functions marked `@trusted` meet their contracts and raise only what they declare, and every `assume` is true. Both are listed in the output.
 3. Unverified code that calls verified functions respects their contracts: the annotated types, the `requires` clauses, and no aliasing between arguments. `PYVERUS_CHECK=1` checks the types and the `requires` clauses that can be executed, but not aliasing.
 4. Nobody replaces functions or classes at run time (monkeypatching).
-5. The program does not run out of memory or stack. Python's recursion limit is not modelled.
+5. The program does not run out of memory or stack. Python's recursion limit is not modelled, so neither is catching `RecursionError` or `MemoryError` with a broad `except Exception`.
 
 pyverus is a young tool and has not been reviewed by verification experts. Do not rely on it for safety-critical code.
 
@@ -73,7 +78,7 @@ pyverus is a young tool and has not been reviewed by verification experts. Do no
 ## Known gaps, and possible next steps
 
 - Generic classes, inheritance.
-- `try`/`except`; sorting with a key; sorting anything but `list[int]`; string ordering.
+- Exceptions with data (custom fields, `e.args`), `except*`, `with` for real context managers; sorting with a key; sorting anything but `list[int]`; string ordering.
 - Set and dict comprehensions.
 - Concrete results of `sort()` are often not proved, although the general facts (sorted, same items) are.
 - `float`: this would need either real-number approximations, which are unsound, or Z3's slow exact floats.

@@ -67,9 +67,11 @@ class Eraser(ast.NodeTransformer):
             old = getattr(s, field, None)
             if isinstance(old, list) and old:
                 new = self.body(old)
-                if not new and field == "body":
+                if not new and field in ("body", "finalbody"):
                     new = [ast.copy_location(ast.Pass(), old[0])]
                 setattr(s, field, new)
+        for h in getattr(s, "handlers", []):
+            h.body = self.body(h.body) or [ast.copy_location(ast.Pass(), h)]
         for case in getattr(s, "cases", []):
             case.body = self.body(case.body) or [ast.copy_location(ast.Pass(), case.pattern)]
         return s

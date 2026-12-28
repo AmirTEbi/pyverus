@@ -72,6 +72,7 @@ class Gen:
         ]  # fmt: skip
         if depth:
             opts += [lambda: [f"if {self.bool_()}:", *self.block(depth - 1), "else:", *self.block(depth - 1)]] * 4
+            opts += [lambda: self.try_(depth - 1)] * 5
             if self.loops:
                 opts += [
                     lambda: [f"for {k} in range({r.choice(['2', 'len(xs)', '3, 0, -1'])}):", *self.block(depth - 1, k)],
@@ -80,6 +81,24 @@ class Gen:
                     lambda: [f"{k} = 2", f"while {k} > 0:", f"    decreases({k})", f"    {k} -= 1", *self.block(depth - 1, k)],
                 ] * 3
         return r.choice(opts)()
+
+    def try_(self, depth):
+        r = self.r
+        body = self.block(depth)
+        if r.random() < 0.3:
+            body += [f"    if {self.bool_()}:", f"        raise {r.choice(['ValueError', 'KeyError', 'IndexError'])}('x')"]
+        out = ["try:", *body, *self.block(depth)]
+        names = r.sample(["IndexError", "KeyError", "ValueError", "ZeroDivisionError", "LookupError", "ArithmeticError", "(KeyError, ValueError)", "Exception"], r.randint(1, 3))
+        fin = r.random() < 0.3
+        if fin and r.random() < 0.3:
+            names = []
+        for n in names:
+            out += [f"except {n}:", *self.block(depth)]
+            if r.random() < 0.15:
+                out.append("    raise")
+        if names and r.random() < 0.3:
+            out += ["else:", *self.block(depth)]
+        return out + (["finally:", *self.block(0)] if fin else [])
 
     def block(self, depth, k=None):
         lines = [x for _ in range(self.r.randint(1, 3)) for x in self.stmt(depth)]
@@ -142,16 +161,16 @@ def one(seed, tmp_path):
 
     if res is None:
         code = claim({})
-        ok, msgs = check(tmp_path, code)
+        ok, msgs = check(tmp_path, code, timeout=2)
         assert not ok, f"seed {seed}: CPython raises, but this was verified:\n{code}"
         return "raises"
     k = r.choice(SHOWN)
     code = claim({k: wrong(r, res[k])})
-    ok, msgs = check(tmp_path, code)
+    ok, msgs = check(tmp_path, code, timeout=2)
     assert not ok, f"seed {seed}: UNSOUND, proved a wrong result (real: {res}):\n{code}"
     if g.loops:
         return "loop"
-    ok, msgs = check(tmp_path, claim(res))
+    ok, msgs = check(tmp_path, claim(res), timeout=2)
     return "proved" if ok else "unproved: " + msgs[0] + "\n" + src
 
 

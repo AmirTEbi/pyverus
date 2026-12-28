@@ -2,6 +2,17 @@
 
 Versions follow [semantic versioning](https://semver.org). Before 1.0, a new minor version may change what is accepted. A fix for accepting a *wrong* program is always listed under **Soundness**.
 
+## 0.3.0 - 2026-12-28
+
+### Added
+- `try` / `except` / `else` / `finally`, with several handlers, tuples of exceptions, `as e`, re-raising and `raise ... from e`. Exceptions from indexing, missing keys, division by zero, `pop`, `remove`, `index`, `min` and `max` can be caught, as can those of functions that declare `raises(...)`.
+- Your own exception classes, if their body is only `pass` or a docstring.
+- `raises(KeyError, k not in d)` now also covers exceptions from built-in operations, not only `raise` statements, and lets exceptions of called functions pass through.
+- `str(x)`; nothing is known about the result unless `x` is a string.
+
+### Changed
+- `raises(E, ...)` also permits subclasses of `E`, as `except E` does in Python.
+
 ## 0.2.0 - 2026-12-28
 
 ### Added

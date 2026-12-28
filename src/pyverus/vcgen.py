@@ -116,7 +116,9 @@ class Verifier:
         self.obs: list[Obligation] = []
         self.dry = 0
         self.writes: list[set] = []
-        self.loops: list = []
+        self.frames: list = []  # enclosing loops, try bodies, handlers and finally blocks
+        self.comp_env = None  # inside a comprehension: the variables outside it
+        self.catching = True
         self.locks: list = []
         self.allow_mut = None
         self.no_return = False
@@ -196,6 +198,141 @@ class Verifier:
         """An obligation that only real execution has to meet."""
         if not self.ghost:
             self.oblige(goal, msg, node)
+
+    # ------------------------------------------------------------ exceptions
+    def fails(self, exc, bad, ok, msg, node):
+        """An operation that Python performs iff `ok` or a subset of it: when `bad` holds it
+        raises exactly `exc`. If that is caught, follow the exception; otherwise it must not happen.
+
+        `bad` must be exact. Cases that are neither ok nor bad (such as xs[i] with a negative
+        i, which works in Python but is not accepted here) stay forbidden in any case."""
+        if self.ghost:
+            return
+        if self.raising(builtin_exception(exc), bad, node):
+            self.oblige(z3.Implies(z3.Not(bad), ok), msg, node)
+        else:
+            self.oblige(ok, msg, node)
+
+    def handled(self, exc):
+        """Is `exc` certainly caught, or declared with raises(...)?"""
+        if not self.catching:
+            return False
+        for f in self.frames:
+            if f["kind"] == "try" and any(exc.under(h) for hs in f["handlers"] for h in hs):
+                return True
+        return any(exc.under(e) for e, _ in self.fn.raises)
+
+    def raising(self, exc, cond, node, certain=True, effect=None):
+        """Branch off a state in which `exc` is raised because of `cond`, and continue here
+        without it. With certain=False, `cond` only makes the exception possible."""
+        if not self.handled(exc):
+            return False
+        here = self.st
+        self.st = here.fork(*self.path, cond)
+        if self.comp_env is not None:
+            self.st.env = {k: replace(b) for k, b in self.comp_env.items()}
+        with self.setting(path=[], binders=0, comp_env=None):
+            if effect:
+                effect()
+            self.jump("raise", exc, node)
+        self.st = here
+        if certain:
+            self.assume(z3.Not(cond))
+        return True
+
+    def jump(self, kind, what, node):
+        """Leave the current point by raise/return/break/continue, going outwards through
+        the enclosing blocks until something stops it."""
+        st, self.st = self.st, State({}, [], False)
+        for f in reversed(self.frames):
+            if f["kind"] == "handler" and f["name"] in st.env:
+                st.env[f["name"]].dead = "Python deletes the exception variable at the end of its except block"
+            elif f["kind"] == "finally":
+                f["pending"].append((kind, what, node, st))
+                return
+            elif f["kind"] == "loop" and kind in ("break", "continue"):
+                f[kind].append(st)
+                return
+            elif f["kind"] == "try" and kind == "raise":
+                for i, hs in enumerate(f["handlers"]):
+                    if any(what.under(h) for h in hs):
+                        f["caught"].append((i, what, st))
+                        return
+                    if not what.exact:  # it may or may not be one of these subclasses
+                        for h in hs:
+                            if h.under(what):
+                                f["caught"].append((i, replace(h, exact=False), st.fork()))
+        self.st = st
+        if kind == "return":
+            self.do_return(what, node)
+        else:
+            self.escape(what, node)
+
+    def escape(self, exc, node):
+        """The exception leaves the function: allowed only as declared with raises(...)."""
+        conds = []
+        for e, c in self.fn.raises:
+            if exc.under(e):
+                with self.scope(self.fn.module, self.entry, None, self.tmap, self.own, True):
+                    conds.append(self.cond(c))
+        self.oblige(z3.Or(*conds) if conds else FALSE,
+                    f"{exc.short} may be raised here, outside the condition declared with raises(...)" if conds
+                    else f"{exc.short} may be raised here; prove this is unreachable, catch it, or declare raises({exc.short}, condition)", node)
+        self.st.alive = False
+
+    def st_Try(self, s):
+        if self.ghost:
+            self.err(s, "try is not available in specifications and proofs")
+        for n in (x for b in s.finalbody for x in ast.walk(b)):
+            if isinstance(n, (ast.Return, ast.Break, ast.Continue)):
+                self.err(n, "return, break and continue inside `finally` are not supported (they silently discard exceptions)")
+        handlers = []
+        for h in s.handlers:
+            ts = [ast.copy_location(ast.Name("BaseException", ast.Load()), h)] if h.type is None else h.type.elts if isinstance(h.type, ast.Tuple) else [h.type]
+            es = [self.module.exception(t.id) if isinstance(t, ast.Name) and t.id not in self.locals else None for t in ts]
+            if None in es:
+                self.err(ts[es.index(None)], "this is not an exception class pyverus knows (a built-in one, or a class with only `pass` that inherits from one)")
+            handlers.append(es)
+        base, n = self.st, len(self.frames)
+        self.st = base.fork()
+        try:
+            fin = {"kind": "finally", "pending": []}
+            if s.finalbody:
+                self.frames.append(fin)
+            body = {"kind": "try", "handlers": handlers, "caught": []}
+            self.frames.append(body)
+            self.block(s.body)
+            self.frames.pop()
+            self.block(s.orelse)
+            outs = [self.st]
+            groups: dict = {}
+            for i, exc, st in body["caught"]:
+                groups.setdefault((i, exc), []).append(st)
+            for (i, exc), sts in groups.items():
+                h = s.handlers[i]
+                self.st = self.join(base.facts, sts)
+                self.frames.append({"kind": "handler", "name": h.name, "exc": exc})
+                if h.name:
+                    ty = VarT("exception")
+                    self.bind_name(h.name, V(self.fresh(h.name, ty, h), ty), h)
+                self.block(h.body)
+                self.frames.pop()
+                if h.name and h.name in self.st.env:
+                    self.st.env[h.name].dead = "Python deletes the exception variable at the end of its except block"
+                outs.append(self.st)
+            self.st = self.join(base.facts, outs)
+            if s.finalbody:
+                self.frames.pop()
+                self.block(s.finalbody)
+                normal = self.st
+                for kind, what, node, st in fin["pending"]:
+                    self.st = st
+                    self.block(s.finalbody)
+                    if self.st.alive:
+                        self.jump(kind, what, node)
+                self.st = normal
+        finally:
+            del self.frames[n:]
 
     def mutable(self, ty):
         return self.module.is_mutable(ty)
@@ -576,7 +713,7 @@ class Verifier:
         if isinstance(op, ast.Mult):
             return V(x * y, INT)
         if isinstance(op, (ast.FloorDiv, ast.Mod)):
-            self.need(y != 0, "possible division by zero", n)
+            self.fails("ZeroDivisionError", y == 0, y != 0, "possible division by zero", n)
             return V(self.divmod(x, y, isinstance(op, ast.Mod)), INT)
         lit = y.as_long() if z3.is_int_value(y) else None
         if isinstance(op, (ast.LShift, ast.RShift)) and lit is not None and 0 <= lit <= 4096:
@@ -683,6 +820,14 @@ class Verifier:
         n = self.w.th(v.ty).len(v.term)
         return n + num(lit) if lit is not None and lit < 0 else self.ev_as(node, INT).term
 
+    def in_range(self, i, ln, node, msg, at, small=False):
+        """Obligation for an index computed by self.index. small: huge indices raise OverflowError."""
+        lit = int_literal(node)
+        bad = i < 0 if lit is not None and lit < 0 else z3.Or(i >= ln, i < -ln)
+        if small and lit is None:
+            bad = z3.And(bad, -(2**63) <= i, i < 2**63)
+        self.fails("IndexError", bad, z3.And(0 <= i, i < ln), msg, at)
+
     def ev_Subscript(self, n, want):
         v = self.unwrap(self.ev(n.value), n, (ListT, DictT, TupleT, Prim))
         w = self.w
@@ -693,7 +838,8 @@ class Verifier:
             return self._step(v, ("field", i % len(v.ty.elems)))
         if isinstance(v.ty, DictT):
             k = self.ev_as(n.slice, v.ty.key).term
-            self.need(w.th(v.ty).has(v.term, k), "the key may not be in the dict", n)
+            has = w.th(v.ty).has(v.term, k)
+            self.fails("KeyError", z3.Not(has), has, "the key may not be in the dict", n)
             return self._step(v, ("key", k))
         if v.term is None or not (v.ty == STR or isinstance(v.ty, ListT)):
             self.err(n, f"cannot index a value of type {v.ty}")
@@ -712,7 +858,7 @@ class Verifier:
                     self.need(0 <= term, "this slice bound may be negative, and Python would then count from the end", bound)
             return V(t.slice(v.term, lo, hi), v.ty)
         i = self.index(v, n.slice)
-        self.need(z3.And(0 <= i, i < ln), "index may be out of range (pyverus requires 0 <= index < len)", n)
+        self.in_range(i, ln, n.slice, "index may be out of range (pyverus requires 0 <= index < len)", n)
         if v.ty == STR:
             return V(w.char(t.idx(v.term, i)), STR)
         return self._step(v, ("idx", i))
@@ -764,7 +910,9 @@ class Verifier:
     @contextlib.contextmanager
     def bound(self, names_vs):
         """Temporarily bind names to values (quantified variables, contract results...)."""
-        saved = dict(self.st.env)
+        saved, outer = dict(self.st.env), self.comp_env
+        if outer is None:
+            self.comp_env = saved
         for n, v in names_vs:
             shared = v.place and self.mutable(v.ty) and not self.ghost
             self.st.env[n] = Bind(v, ghost=self.ghost, borrow=v.place.root if shared else None)
@@ -773,7 +921,7 @@ class Verifier:
             yield
         finally:
             self.binders -= 1
-            self.st.env = saved
+            self.st.env, self.comp_env = saved, outer
 
     def raw(self, name, ty):
         return self.w.fresh(name, ty)
@@ -1176,10 +1324,20 @@ class Verifier:
             with self.scope(f.module, env, None, tmap, own, True):
                 g = self.cond(c)
             self.oblige(g, f"precondition of {f.name} not satisfied", n, (f.module, c))
+        may = []
         for exc, c in f.raises:
             with self.scope(f.module, env, None, tmap, own, True):
                 g = self.cond(c)
-            self.oblige(z3.Not(g), f"this call may raise {exc}", n, (f.module, c))
+            may.append((exc, g, c))
+        for exc, g, c in may:
+            # When it raises, the callee may already have changed the arguments it modifies.
+            def effect():
+                for p in f.modifies:
+                    if args[p].place:
+                        self.mutate(args[p].place, self.w.fresh(p, args[p].ty), n)
+
+            if not self.raising(exc, g, n, certain=False, effect=effect):
+                self.oblige(z3.Not(g), f"this call may raise {exc.short}", n, (f.module, c))
         post = dict(env)
         for p in f.modifies:
             new = V(self.fresh(p, args[p].ty, n), args[p].ty)
@@ -1393,7 +1551,8 @@ class Verifier:
     def _minmax(self, n, which):
         if len(n.args) == 1:
             v = self.ev_as(n.args[0], ListT(INT))
-            self.need(self.w.th(v.ty).len(v.term) > 0, f"{which}() of a list that may be empty", n)
+            ln = self.w.th(v.ty).len(v.term)
+            self.fails("ValueError", ln == 0, ln > 0, f"{which}() of a list that may be empty", n)
             return V(self.w.minmax(which)(v.term), INT)
         r = self.ev_as(n.args[0], INT).term
         for a in n.args[1:]:
@@ -1442,6 +1601,13 @@ class Verifier:
         x = self.ev_as(self.one(n), INT).term
         self.need(z3.And(0 <= x, x < 0x110000), "chr() argument may be out of range", n)
         return V(self.w.char(x), STR)
+
+    def py_str(self, n, want):
+        v = self.ev(self.one(n))
+        if v.ty == STR:
+            return V(v.term, STR)
+        self.in_exec_only(n, "conversions with str()")
+        return V(self.fresh("str", STR, n), STR)
 
     def py_print(self, n, want):
         self.in_exec_only(n, "calls to print()")
@@ -1560,10 +1726,10 @@ class Verifier:
     def m_list_pop(self, v, t, n):
         xs, ln = v.term, t.len(v.term)
         if not n.args or int_literal(n.args[0]) == -1:
-            self.need(ln > 0, "pop() from a list that may be empty", n)
+            self.fails("IndexError", ln == 0, ln > 0, "pop() from a list that may be empty", n)
             return self._put(v, t.slice(xs, num(0), ln - 1), n, V(t.idx(xs, ln - 1), v.ty.elem))
         i = self.index(v, self.one(n))
-        self.need(z3.And(0 <= i, i < ln), "pop index may be out of range", n)
+        self.in_range(i, ln, n.args[0], "pop index may be out of range", n, small=True)
         return self._put(v, self._cut(t, xs, i), n, V(t.idx(xs, i), v.ty.elem))
 
     def m_list_extend(self, v, t, n):
@@ -1598,7 +1764,7 @@ class Verifier:
 
     def m_list_remove(self, v, t, n):
         x = self.ev_as(self.one(n), v.ty.elem).term
-        self.need(t.has(v.term, x), "remove() of an element that may be absent", n)
+        self.fails("ValueError", z3.Not(t.has(v.term, x)), t.has(v.term, x), "remove() of an element that may be absent", n)
         return self._put(v, self._cut(t, v.term, t.pos(v.term, x)), n)
 
     def m_list_sort(self, v, t, n):
@@ -1620,7 +1786,7 @@ class Verifier:
 
     def m_list_index(self, v, t, n):
         x = self.ev_as(self.one(n), v.ty.elem).term
-        self.need(t.has(v.term, x), "index() of an element that may be absent", n)
+        self.fails("ValueError", z3.Not(t.has(v.term, x)), t.has(v.term, x), "index() of an element that may be absent", n)
         return V(t.pos(v.term, x), INT)
 
     def m_set_add(self, v, t, n):
@@ -1631,7 +1797,7 @@ class Verifier:
 
     def m_set_remove(self, v, t, n):
         x = self._elem(v, self.one(n))
-        self.need(t.has(v.term, x), "remove() of an element that may be absent", n)
+        self.fails("KeyError", z3.Not(t.has(v.term, x)), t.has(v.term, x), "remove() of an element that may be absent", n)
         return self._put(v, t.rem(v.term, x), n)
 
     def m_set_issubset(self, v, t, n):
@@ -1652,7 +1818,7 @@ class Verifier:
 
     def m_dict_pop(self, v, t, n):
         k = self.ev_as(self.one(n), v.ty.key).term
-        self.need(t.has(v.term, k), "the key may not be in the dict", n)
+        self.fails("KeyError", z3.Not(t.has(v.term, k)), t.has(v.term, k), "the key may not be in the dict", n)
         return self._put(v, t.rem(v.term, k), n, V(t.get(v.term, k), v.ty.val))
 
     def _fix(self, v, t, n, at_end):
@@ -1772,7 +1938,7 @@ class Verifier:
                 step, ty = ("key", k), c.ty.val
             elif isinstance(c.ty, ListT) and not isinstance(target.slice, ast.Slice) and c.term is not None:
                 i = self.index(c, target.slice)
-                self.need(z3.And(0 <= i, i < self.w.th(c.ty).len(c.term)), "index may be out of range (pyverus requires 0 <= index < len)", target)
+                self.in_range(i, self.w.th(c.ty).len(c.term), target.slice, "index may be out of range (pyverus requires 0 <= index < len)", target)
                 step, ty = ("idx", i), c.ty.elem
             else:
                 self.err(target, f"cannot assign to an item of {c.ty} this way")
@@ -1837,7 +2003,7 @@ class Verifier:
         t = s.targets[0]
         want = self.var_types.get(t.id) if isinstance(t, ast.Name) else None
         if isinstance(t, (ast.Subscript, ast.Attribute)) and not has_calls(t):
-            with self.setting(dry=self.dry + 1):  # just to learn the expected type
+            with self.setting(dry=self.dry + 1, catching=False):  # just to learn the expected type
                 saved, self.st = self.st, self.st.fork()
                 try:
                     want = None if isinstance(getattr(t, "slice", None), ast.Slice) else self.ev(t).ty
@@ -1995,7 +2161,7 @@ class Verifier:
             self.err(s, "return is not allowed inside a proof block")
         ret = self.fn.ret
         v = self.rhs(s.value, ret) if s.value else self._none()
-        self.do_return(self.coerce(v, ret, s), s)
+        self.jump("return", self.consume(self.coerce(v, ret, s), s), s)
 
     def do_return(self, v, node):
         v = self.consume(v, node)
@@ -2007,21 +2173,31 @@ class Verifier:
         self.st.alive = False
 
     def st_Raise(self, s):
-        e = s.exc.func if isinstance(s.exc, ast.Call) else s.exc
-        if not isinstance(e, ast.Name) or self.ghost:
+        if self.ghost:
             self.err(s, "unsupported raise")
+        if s.cause is not None and not isinstance(s.cause, (ast.Name, ast.Constant)):
+            self.err(s.cause, "only `from None` and `from name` are supported")
+        caught = [f for f in reversed(self.frames) if f["kind"] == "handler"]
+        if isinstance(s.cause, ast.Name) and s.cause.id not in [f["name"] for f in caught]:
+            self.err(s.cause, "only a caught exception can be used after `from`")
+        e = s.exc.func if isinstance(s.exc, ast.Call) else s.exc
+        if e is None:
+            if not caught:
+                self.err(s, "a bare `raise` is only allowed inside an except block")
+            exc = caught[0]["exc"]
+        elif isinstance(e, ast.Name) and e.id in self.locals and e is s.exc:
+            self.bind_of(e.id, e)
+            exc = next((f["exc"] for f in caught if f["name"] == e.id), None)
+        else:
+            exc = self.module.exception(e.id) if isinstance(e, ast.Name) and e.id not in self.locals else None
+        if exc is None:
+            self.err(s, "unsupported raise: use a built-in exception, or a class with only `pass` that inherits from one")
         if isinstance(s.exc, ast.Call):
+            if s.exc.keywords:
+                self.err(s, "keyword arguments of exceptions are not supported")
             for a in s.exc.args:
                 self.ev(a)
-        conds = []
-        for exc, c in self.fn.raises:
-            if exc == e.id:
-                with self.scope(self.fn.module, self.entry, None, self.tmap, self.own, True):
-                    conds.append(self.cond(c))
-        self.oblige(z3.Or(*conds) if conds else FALSE,
-                    f"{e.id} may be raised here, outside the condition declared with raises(...)" if conds
-                    else f"{e.id} may be raised here; prove this is unreachable or declare raises({e.id}, condition)", s)
-        self.st.alive = False
+        self.jump("raise", exc, s)
 
     # -- branching
     def join(self, base, states):
@@ -2091,13 +2267,11 @@ class Verifier:
 
     def st_Break(self, s):
         self._jump(s)
-        self.loops[-1]["break"].append(self.st)
-        self.st = State({}, [], False)
+        self.jump("break", None, s)
 
     def st_Continue(self, s):
         self._jump(s)
-        self.loops[-1]["continue"].append(self.st)
-        self.st = State({}, [], False)
+        self.jump("continue", None, s)
 
     def loop_header(self, s):
         invs, dec, body = [], None, list(s.body)
@@ -2175,8 +2349,8 @@ class Verifier:
 
         def iteration(hh):
             """Run the body once from the head state; returns the state in which the loop test failed."""
-            frame = {"break": [], "continue": []}
-            self.loops.append(frame)
+            frame = {"kind": "loop", "break": [], "continue": []}
+            self.frames.append(frame)
             nlocks = len(self.locks)
             try:
                 if it is None:
@@ -2210,12 +2384,14 @@ class Verifier:
                 return exit_, frame["break"], ends
             finally:
                 del self.locks[nlocks:]
-                self.loops.pop()
+                self.frames.pop()
 
         # Dry runs find out which variables the body changes, and which it gives away.
         types = dict(self.var_types)
         self.writes.append(set())
         self.dry += 1
+        # exceptions followed during a dry run are not real: forget them afterwards
+        real = [(f, k, len(f[k])) for f in self.frames for k in ("caught", "pending", "break", "continue") if k in f]
         try:
             while True:
                 _, _, ends = iteration(head(self.writes[-1]))
@@ -2232,6 +2408,8 @@ class Verifier:
         finally:
             self.dry -= 1
             changed = self.writes.pop()
+            for f, k, size in real:
+                del f[k][size:]
         self.var_types = types
         for n in changed:
             self.write(n)
@@ -2291,7 +2469,7 @@ class Verifier:
     def run(self):
         f = self.fn
         self.locals = {n.id for s in f.body for n in ast.walk(s) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
-        self.locals |= {n.name for s in f.body for n in ast.walk(s) if isinstance(n, (ast.MatchAs,)) and n.name}
+        self.locals |= {n.name for s in f.body for n in ast.walk(s) if isinstance(n, (ast.MatchAs, ast.ExceptHandler)) and n.name}
         for p, t in f.params:
             self.var_types[p] = t
             v = V(self.w.fresh(p, t), t)

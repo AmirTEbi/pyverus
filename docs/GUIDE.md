@@ -148,10 +148,35 @@ Try them in this order.
 - Slices past the end are shortened, as in Python. A computed bound, as in `xs[:n]`, must not be negative. Inside contracts a negative computed bound counts as 0.
 - A loop variable cannot be used after its loop.
 - Calls that change something (`xs.pop()`) must be a statement of their own or `x = xs.pop()`.
-- `raises(ValueError, condition)` states when a function may raise. Callers must show that the condition is false.
 - Inside contracts nothing is checked for crashes: an out-of-range `xs[i]` there is just an unknown value. Write the bounds in, as in `implies(0 <= i < len(xs), ...)`.
 
-## 9. Using verified functions from ordinary code
+## 9. Exceptions
+
+A `@verify` function may not raise anything by surprise. For each possible exception you have three choices.
+
+**Rule it out**, with a `requires` or a check. **Catch it:**
+
+```python
+try:
+    return table[key]
+except KeyError:
+    return default
+```
+
+**Or declare it**, so that callers have to deal with it:
+
+```python
+@verify
+def withdraw(balance: int, amount: int) -> int:
+    raises(NotEnoughMoney, amount > balance)
+    ensures(lambda r: r == balance - amount and r >= 0)
+```
+
+`raises(E, condition)` means that `E` is raised *only if* the condition holds. It does not promise that `E` is *always* raised then. If callers need to know that a normal return means "there was enough money", say so in `ensures`, as `r >= 0` does here.
+
+In a handler, remember that part of the `try` block has already run. If something was changed before the exception, it stays changed. See [examples/06_exceptions.py](../examples/06_exceptions.py).
+
+## 10. Using verified functions from ordinary code
 
 pyverus checks calls between verified functions. It cannot see calls from other code, such as a notebook or a script. There, a proof only helps if the caller respects `requires` and the types.
 
@@ -164,6 +189,6 @@ pyverus.runtime.ContractError: max_of: the caller broke `requires(len(xs) > 0)`
 
 It also checks that `@trusted` functions keep their promises. Clauses that only the verifier understands, such as `forall` and `@spec` functions, are skipped. It is off by default because it takes time.
 
-## 10. Where to start
+## 11. Where to start
 
 Work through `examples/` in order. For practice, delete an invariant from `02_search_and_sort.py` and see what the error says, then try to write it back yourself.
