@@ -44,7 +44,7 @@ Fresh install: `source env.sh && uv python install 3.12 && uv sync --managed-pyt
 ## Read next
 
 - [docs/GUIDE.md](docs/GUIDE.md): a tutorial that assumes no background in verification.
-- [examples/](examples): six verified files, from easy to hard.
+- [examples/](examples): seven verified files, from easy to hard.
 - [docs/DESIGN.md](docs/DESIGN.md): how it works, how it compares to Verus, and what you have to trust.
 
 ## What is supported
@@ -52,7 +52,7 @@ Fresh install: `source env.sh && uv python install 3.12 && uv sync --managed-pyt
 | | |
 |---|---|
 | Types | `int`, `bool`, `str`, `None`, `list`, `dict`, `set`, fixed-size `tuple`, `@dataclass` (frozen or not), unions such as `A \| B \| None`, type parameters `[T]` |
-| Code | `if`, `while`, `for` (also `enumerate`, `zip`, `reversed`, `.items()`), `match`, `break`/`continue`/`else`, recursion, methods, list comprehensions with one `for`, `raise`, `try`/`except`/`else`/`finally` |
+| Code | `if`, `while`, `for` (also `enumerate`, `zip`, `reversed`, `.items()`), `match`, `break`/`continue`/`else`, recursion, methods, list comprehensions with one `for`, `raise`, `try`/`except`/`else`/`finally`, sorting with `key=` and `reverse=` |
 | Proofs | pre- and postconditions, loop invariants, termination, `@spec` functions, `@proof` lemmas, quantifiers, `old(...)`, `choose`, nonlinear arithmetic |
 
 **Not supported:** `float`, NumPy/pandas, inheritance, closures, generators, `async`, I/O, threads. pyverus rejects these with a message instead of guessing. Code that needs them can be wrapped in a `@trusted` function, whose contract is believed without proof.

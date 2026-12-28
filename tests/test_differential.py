@@ -45,7 +45,7 @@ class Gen:
             lambda: f"({e()} in xs)", lambda: f"({e()} not in st)", lambda: f"({e()} in d)",
             lambda: f"({self.bool_(0)} and {self.bool_(0)})" if d else "True", lambda: f"({self.bool_(0)} or {self.bool_(0)})" if d else "False",
             lambda: f"(not {self.bool_(0)})" if d else "(a == b)", lambda: "all(x > 0 for x in xs)", lambda: "any(x == a for x in xs)",
-            lambda: f"({r.choice(['s', repr('ab')])} == s[:2])" if d else "(s == 'ab')", lambda: "('a' in s)", lambda: "s.startswith('a')",
+            lambda: f"({r.choice(['s', repr('ab')])} == s[:2])" if d else "(s == 'ab')", lambda: "('a' in s)", lambda: f"(s {r.choice(['<', '<=', '>', '>='])} {r.choice([chr(39) + 'ab' + chr(39), 's[1:]', chr(39) + 'a' + chr(39)])})", lambda: f"((a, {e()}) {r.choice(['<', '<=', '>', '>='])} (b, {e()}))", lambda: "s.startswith('a')",
             lambda: "bool(xs)",
         ])()  # fmt: skip
 
@@ -53,9 +53,23 @@ class Gen:
         r, e = self.r, lambda: self.int_(1)
         return r.choice([
             lambda: f"xs + [{e()}]", lambda: f"[{e()}, {e()}]", lambda: "xs[1:]", lambda: "xs[:-1]", lambda: "xs[-2:]", lambda: "xs[1:9]", lambda: "xs[:abs(a)]", lambda: "xs[abs(b):]", lambda: f"[x for x in xs if x > {self.lit()}]", lambda: f"[x * 2 for x in xs if x != a]", lambda: "[i for i in range(4) if i % 2 == 0]", lambda: "xs[:2] + xs[2:]", lambda: "xs.copy()",
-            lambda: f"[x + {self.lit()} for x in xs]", lambda: f"[{e()}] * 3", lambda: "sorted(xs)", lambda: "[i * i for i in range(3)]",
+            lambda: f"[x + {self.lit()} for x in xs]", lambda: f"[{e()}] * 3", lambda: "sorted(xs)", self.sorted_, self.sorted_, lambda: f"[k[1] for k in {self.sorted_pairs()}]", lambda: "[i * i for i in range(3)]",
             lambda: "[i for i in range(1, 4)]", lambda: "list(range(5, 0, -2))",
         ])()  # fmt: skip
+
+    def sort_args(self):
+        r = self.r
+        key = r.choice(["-x", "x % 2", "abs(x)", "x * a", "(x % 2, -x)", "(x == b, x)", "x > a", "a // x", "d[x]", "xs2[x]", "str2[:x % 3]", "0", self.lit()])
+        key = key.replace("xs2", "[5, 1, 5]").replace("str2", "'ba'")
+        return r.choice([f"key=lambda x: {key}", f"key=lambda x: {key}", f"key=lambda x: {key}, reverse=True", "key=abs", "reverse=True", f"key=lambda x: {key}, reverse={self.bool_(0)}"])
+
+    def sorted_(self):
+        return f"sorted(xs, {self.sort_args()})"
+
+    def sorted_pairs(self):
+        """Pairs with many equal keys, so that the order of ties matters."""
+        pairs = "[(k % 2, k) for k in xs]"
+        return self.r.choice([f"sorted({pairs}, key=lambda p: p[0])", f"sorted({pairs}, key=lambda p: p[0], reverse=True)", f"sorted({pairs})", f"sorted({pairs}, key=lambda p: (s[:p[0]], b))"])
 
     def stmt(self, depth):
         r, e = self.r, lambda: self.int_(r.choice([0, 1, 1, 2]))
@@ -65,7 +79,7 @@ class Gen:
             lambda: [f"{r.choice('ab')} = {e()}"], lambda: [f"{r.choice('ab')} = {e()}"], lambda: [f"{r.choice('ab')} {r.choice(['+=', '-=', '*='])} {e()}"],
             lambda: ["a, b = b, a"], lambda: [f"a, b = {e()}, {e()}"], lambda: [f"xs = {self.list_()}"], lambda: [f"xs.append({e()})"],
             lambda: [f"a = xs.pop({r.choice(['', '0', '-1', '1'])})"], lambda: [f"xs[{r.choice(['0', '-1', 'a', '1'])}] = {e()}"], lambda: [f"xs.insert({r.choice(['0', '1'])}, {e()})"],
-            lambda: ["xs[0], xs[1] = xs[1], xs[0]"], lambda: ["xs[0] += 1"], lambda: ["xs.reverse()"], lambda: ["xs.sort()"], lambda: ["del xs[0]"], lambda: [f"xs.remove({e()})"],
+            lambda: ["xs[0], xs[1] = xs[1], xs[0]"], lambda: ["xs[0] += 1"], lambda: ["xs.reverse()"], lambda: ["xs.sort()"], lambda: [f"xs.sort({self.sort_args()})"], lambda: [f"xs.sort({self.sort_args()})"], lambda: ["del xs[0]"], lambda: [f"xs.remove({e()})"],
             lambda: [f"xs += [{e()}]"], lambda: [f"ys{k} = xs", f"ys{k}.append({self.lit()})", f"xs = ys{k}"],
             lambda: [f"st.add({e()})"], lambda: [f"st.discard({e()})"], lambda: ["st = set(xs)"], lambda: [f"st = st {r.choice('|&-')} {{1, 2}}"], lambda: [f"st.remove({e()})"],
             lambda: [f"d[{e()}] = {e()}"], lambda: [f"del d[{e()}]"], lambda: [f"a = d.pop({e()})"], lambda: ["s = s + 'b'"], lambda: ["s = s[1:]"], lambda: ["s = 'x' + s"],

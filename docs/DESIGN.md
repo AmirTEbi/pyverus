@@ -50,6 +50,8 @@ With these rules a mutable object can be modelled as a plain value, without a mo
 - A function with `raises(LookupError, ...)` may raise a subclass, so `except KeyError` may or may not catch it. Both are considered.
 - A handler never excuses a broken `requires`, a failed proof or a possible `None`.
 
+**Sorting.** Each different key gets its own function `sortby`, with a map from new to old positions. The axioms say that this map is one-to-one, that keys are in order, and that ties keep their order. Only one list satisfies all three, so nothing is lost. Variables used in the key are extra arguments of the function. A key may not read the list that `.sort()` is working on, because CPython shows it as empty at that moment.
+
 ## What you have to trust
 
 A result of "verified" means the contract holds, provided that:
@@ -78,9 +80,9 @@ pyverus is a young tool and has not been reviewed by verification experts. Do no
 ## Known gaps, and possible next steps
 
 - Generic classes, inheritance.
-- Exceptions with data (custom fields, `e.args`), `except*`, `with` for real context managers; sorting with a key; sorting anything but `list[int]`; string ordering.
+- Exceptions with data (custom fields, `e.args`), `except*`, `with` for real context managers.
+- Sorting sets and dicts (`sorted(d.items())`), `min` and `max` with a key, and sort keys that call `@verify` functions.
 - Set and dict comprehensions.
-- Concrete results of `sort()` are often not proved, although the general facts (sorted, same items) are.
 - `float`: this would need either real-number approximations, which are unsound, or Z3's slow exact floats.
 - A real editor extension that shows counterexamples; the VS Code tasks show only messages.
 

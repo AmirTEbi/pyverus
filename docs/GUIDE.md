@@ -176,7 +176,28 @@ def withdraw(balance: int, amount: int) -> int:
 
 In a handler, remember that part of the `try` block has already run. If something was changed before the exception, it stays changed. See [examples/06_exceptions.py](../examples/06_exceptions.py).
 
-## 10. Using verified functions from ordinary code
+## 10. Sorting
+
+`sorted` and `.sort` work as in Python, with `key=` and `reverse=`:
+
+```python
+@verify
+def by_age(people: list[Person]) -> list[Person]:
+    ensures(lambda r: r == sorted(people, key=lambda p: p.age))
+    return sorted(people, key=lambda p: p.age)
+```
+
+After sorting, pyverus knows that the list has the same items, that the keys are in order, and that items with equal keys kept their original order.
+
+- A key is an `int`, `bool`, `str` or a tuple of these. A tuple sorts by its first part, then the second: `key=lambda p: (-p.age, p.name)`.
+- Write the key as a `lambda`, or use a built-in such as `len` or `abs`. It cannot call your own `@verify` functions.
+- The key must work for every item. `key=lambda n: score[n]` needs every `n` to be in `score`, or a `try` or `raises` for the `KeyError`.
+- `sorted(xs)` is refused if the items are mutable, because the new list would share them. Use `xs.sort()` instead.
+- Sets and dicts cannot be sorted directly, because pyverus does not model their order.
+
+See [examples/07_sorting.py](../examples/07_sorting.py).
+
+## 11. Using verified functions from ordinary code
 
 pyverus checks calls between verified functions. It cannot see calls from other code, such as a notebook or a script. There, a proof only helps if the caller respects `requires` and the types.
 
@@ -189,6 +210,6 @@ pyverus.runtime.ContractError: max_of: the caller broke `requires(len(xs) > 0)`
 
 It also checks that `@trusted` functions keep their promises. Clauses that only the verifier understands, such as `forall` and `@spec` functions, are skipped. It is off by default because it takes time.
 
-## 11. Where to start
+## 12. Where to start
 
 Work through `examples/` in order. For practice, delete an invariant from `02_search_and_sort.py` and see what the error says, then try to write it back yourself.

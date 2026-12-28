@@ -26,6 +26,12 @@ def Implies(a, b):
     return b if z3.is_true(a) else z3.Implies(a, b)
 
 
+def MultiPattern(*terms):
+    """z3.MultiPattern drops its last reference to the terms before it uses them, which corrupts
+    memory if nothing else refers to them. Here `terms` keeps them alive during the call."""
+    return z3.MultiPattern(*terms)
+
+
 # ---------------------------------------------------------------- triggers
 
 
@@ -85,7 +91,7 @@ def pick_triggers(vars_, body):
         if vs - covered:
             chosen.append(e)
             covered |= vs
-    return [z3.MultiPattern(*chosen)] if covered == need else []
+    return [MultiPattern(*chosen)] if covered == need else []
 
 
 def quantify(is_forall, vars_, body, patterns=None):
@@ -293,7 +299,7 @@ class World:
         s, r, w = z3.Consts("s r w", S)
         x, y = z3.Consts("x y", E)
         i, j, a, b, c, d = z3.Ints("i j a b c d")
-        MP, A, If = z3.MultiPattern, z3.And, z3.If
+        MP, A, If = MultiPattern, z3.And, z3.If
         ok = lambda k, q: A(0 <= k, k < ln(q))
         ax = lambda n, *r_: self.ax("seq " + n, *r_)
 
@@ -369,20 +375,104 @@ class World:
             s, i = z3.Const("s", t.sort), z3.Int("i")
             self.ax(which + " attained", [s], Implies(t.len(s) > 0, t.has(s, m(s))), m(s))
             le = (lambda p, q: p <= q) if which == "max" else (lambda p, q: q <= p)
-            self.ax(which + " bound", [s, i], Implies(z3.And(0 <= i, i < t.len(s)), le(t.idx(s, i), m(s))), z3.MultiPattern(m(s), t.idx(s, i)))
+            self.ax(which + " bound", [s, i], Implies(z3.And(0 <= i, i < t.len(s)), le(t.idx(s, i), m(s))), MultiPattern(m(s), t.idx(s, i)))
         return getattr(t, which)
 
-    def sorted_fn(self):
-        t = self.th(ListT(INT))
-        if not hasattr(t, "sorted"):
-            f = t.sorted = self.fn("sorted", t.ty, t.sort, t.sort)
-            s = z3.Const("s", t.sort)
-            i, j, x = z3.Ints("i j x")
-            self.ax("sorted len", [s], t.len(f(s)) == t.len(s), f(s))
-            self.ax("sorted order", [s, i, j], Implies(z3.And(0 <= i, i <= j, j < t.len(s)), t.idx(f(s), i) <= t.idx(f(s), j)), z3.MultiPattern(t.idx(f(s), i), t.idx(f(s), j)))
-            self.ax("sorted count", [s, x], t.count(f(s), x) == t.count(s, x), t.count(f(s), x), z3.MultiPattern(f(s), t.count(s, x)))
-            self.ax("sorted has", [s, x], t.has(f(s), x) == t.has(s, x), t.has(f(s), x), z3.MultiPattern(f(s), t.has(s, x)))
-        return t.sorted
+    def orderable(self, ty):
+        return ty in (INT, BOOL, STR) or isinstance(ty, TupleT) and all(map(self.orderable, ty.elems))
+
+    def less(self, ty, a, b):
+        """Python's a < b, for orderable types."""
+        if ty == INT:
+            return a < b
+        if ty == BOOL:
+            return z3.And(z3.Not(a), b)
+        if ty == STR:
+            ca, cb = self.as_char(a), self.as_char(b)
+            return ca < cb if ca is not None and cb is not None else self.str_less(a, b)
+        r = z3.BoolVal(False)
+        for i, t in reversed(list(enumerate(ty.elems))):  # the first difference decides
+            x, y = self.field(ty, a, i), self.field(ty, b, i)
+            r = z3.Or(self.less(t, x, y), And(self.eq(t, x, y), r))
+        return r
+
+    def str_less(self, a, b):
+        """Strings are compared at the first position where they differ (or where one ends)."""
+        t = self.th(STR)
+        if not hasattr(t, "less"):
+            S, I = t.sort, z3.IntSort()
+            lt, diff = t.less, t.diff = self.fn("strlt", STR, S, S, z3.BoolSort()), self.fn("strdiff", STR, S, S, I)
+            p, q = z3.Consts("p q", S)
+            j, d = z3.Int("j"), diff(p, q)
+            ax = lambda n, *r: self.ax("str " + n, *r)
+            ax("less", [p, q], lt(p, q) == z3.And(d < t.len(q), z3.Or(d == t.len(p), t.idx(p, d) < t.idx(q, d))), lt(p, q))
+            ax("diff range", [p, q], z3.And(0 <= d, d <= t.len(p), d <= t.len(q)), d)
+            ax("diff before", [p, q, j], Implies(z3.And(0 <= j, j < d), t.idx(p, j) == t.idx(q, j)), MultiPattern(d, t.idx(p, j)), MultiPattern(d, t.idx(q, j)))
+            ax("diff at", [p, q], Implies(z3.And(d < t.len(p), d < t.len(q)), t.idx(p, d) != t.idx(q, d)), d)
+            ax("diff none", [p, q], Implies(z3.And(d == t.len(p), d == t.len(q)), p == q), d)
+            ax("diff symmetric", [p, q], d == diff(q, p), d)
+        return t.less(a, b)
+
+    def sorted_by(self, ety, xs, elem, kty, key, reverse):
+        """sorted(xs, key=lambda elem: key, reverse=reverse), where `key` is a term about the
+        constant `elem` and `reverse` a Bool term.
+
+        Each different key gets a function of its own. The other constants in `key` become extra
+        arguments of that function, so that it is still correct when they are bound by a quantifier.
+        `src` maps positions in the result to positions in xs and `dst` is its inverse. Together
+        with the order of the keys, and ties staying in their original order, this describes
+        Python's result completely."""
+        t = self.th(ListT(ety))
+        caps, seen, todo = [], {elem.get_id()}, [key]
+        while todo:
+            e = todo.pop()
+            if e.get_id() in seen:
+                continue
+            seen.add(e.get_id())
+            if z3.is_quantifier(e):
+                todo.append(e.body())
+            elif z3.is_const(e) and e.decl().kind() == UNINTERP:
+                caps.append(e)
+            else:
+                todo.extend(e.children())
+        x = z3.Const(self.name("elem"), elem.sort())
+        cs = [z3.Const(self.name(f"cap{i}"), c.sort()) for i, c in enumerate(caps)]
+        body = z3.substitute(key, (elem, x), *zip(caps, cs))
+        fixed = z3.is_true(reverse) or z3.is_false(reverse)
+        rev = reverse if fixed else z3.Const(self.name("rev"), z3.BoolSort())
+        if not fixed:
+            caps, cs = [*caps, reverse], [*cs, rev]
+        memo = self.__dict__.setdefault("_sorts_by", {})
+        ident = (ety, kty, str(rev) if fixed else None, body.get_id())
+        if ident not in memo:
+            k, sig, I = len(memo), [c.sort() for c in cs], z3.IntSort()
+            f = self.fn(f"sortby{k}", t.ty, t.sort, *sig, t.sort)
+            src_, dst_ = self.fn(f"sortsrc{k}", t.ty, t.sort, *sig, I, I), self.fn(f"sortdst{k}", t.ty, t.sort, *sig, I, I)
+            memo[ident] = (f, body)  # keeping `body` alive keeps its id unique
+            s, y = z3.Const("s", t.sort), z3.Const("y", elem.sort())
+            i, j = z3.Ints("i j")
+            r, ln, MP = f(s, *cs), t.len(s), MultiPattern
+            src, dst = (lambda a: src_(s, *cs, a)), (lambda a: dst_(s, *cs, a))
+            at = lambda a: z3.substitute(body, (x, t.idx(r, a)))
+            ordered = lambda lo, hi: z3.And(z3.Not(self.less(kty, hi, lo)), z3.Or(self.less(kty, lo, hi), src(i) < src(j)))
+            up, down = ordered(at(i), at(j)), ordered(at(j), at(i))
+            ax = lambda n, *a: self.ax(f"sortby{k} {n}", *a)
+            ax("len", [s, *cs], t.len(r) == ln, r)
+            ax("src", [s, *cs, j], Implies(z3.And(0 <= j, j < ln), z3.And(0 <= src(j), src(j) < ln, t.idx(r, j) == t.idx(s, src(j)))), t.idx(r, j))
+            ax("dst", [s, *cs, i], Implies(z3.And(0 <= i, i < ln), z3.And(0 <= dst(i), dst(i) < ln, t.idx(r, dst(i)) == t.idx(s, i))), MP(r, t.idx(s, i)))
+            # Outside the list both maps are the identity, so these hold for every position.
+            ax("dst src", [s, *cs, j], dst(src(j)) == j, src(j))
+            ax("src dst", [s, *cs, i], src(dst(i)) == i, dst(i))
+            # A stable sort of a list that is in order already moves nothing. Without this, r == s
+            # makes "dst" above produce dst(i), dst(dst(i)), ... without end.
+            ax("src same", [s, *cs, j], Implies(r == s, src(j) == j), src(j))
+            ax("dst same", [s, *cs, i], Implies(r == s, dst(i) == i), dst(i))
+            ax("order", [s, *cs, i, j],
+               Implies(z3.And(0 <= i, i < j, j < ln), down if z3.is_true(rev) else up if fixed else z3.If(rev, down, up)),
+               MP(t.idx(r, i), t.idx(r, j)))
+            ax("count", [s, *cs, y], t.count(r, y) == t.count(s, y), t.count(r, y), MP(r, t.count(s, y)))
+            ax("has", [s, *cs, y], t.has(r, y) == t.has(s, y), t.has(r, y), MP(r, t.has(s, y)))
+        return memo[ident][0](xs, *caps)
 
     def _map(self, t, kty, vty):
         ty, M, K, V = t.ty, t.sort, self.sort(kty), self.sort(vty)
@@ -394,7 +484,7 @@ class World:
         m, n = z3.Consts("m n", M)
         k, l = z3.Consts("k l", K)
         v = z3.Const("v", V)
-        MP, A, If = z3.MultiPattern, z3.And, z3.If
+        MP, A, If = MultiPattern, z3.And, z3.If
         ax = lambda nm, *r: self.ax("dict " + nm, *r)
         ax("len nonneg", [m], t.len(m) >= 0, t.len(m))
         ax("len 0 is empty", [m], (t.len(m) == 0) == (m == t.empty), t.len(m))
@@ -423,7 +513,7 @@ class World:
         t.union, t.inter, t.diff, t.sub = f("sunion", S, S, S), f("sinter", S, S, S), f("sdiff", S, S, S), f("ssub", S, S, B)
         a, b = z3.Consts("a b", S)
         x, y = z3.Consts("x y", E)
-        MP, A, If = z3.MultiPattern, z3.And, z3.If
+        MP, A, If = MultiPattern, z3.And, z3.If
         ax = lambda nm, *r: self.ax("set " + nm, *r)
         ax("len nonneg", [a], t.len(a) >= 0, t.len(a))
         ax("len 0 is empty", [a], (t.len(a) == 0) == (a == t.empty), t.len(a))
@@ -450,7 +540,7 @@ class World:
         if not hasattr(st, "of_list"):
             f = st.of_list = self.fn("of_list", lt.ty, lt.sort, st.sort)
             s, x = z3.Const("s", lt.sort), z3.Const("x", self.sort(ety))
-            self.ax("of_list has", [s, x], st.has(f(s), x) == lt.has(s, x), st.has(f(s), x), z3.MultiPattern(f(s), lt.has(s, x)))
+            self.ax("of_list has", [s, x], st.has(f(s), x) == lt.has(s, x), st.has(f(s), x), MultiPattern(f(s), lt.has(s, x)))
             self.ax("of_list len", [s], st.len(f(s)) <= lt.len(s), f(s))
         return st.of_list
 

@@ -29,6 +29,10 @@ class Model:
             return tuple(elem() for _ in range(r.randint(0, 5)))
         if name == "list[list[int]]":
             return tuple(tuple(elem() for _ in range(r.randint(0, 2))) for _ in range(r.randint(0, 4)))
+        if name == "list[str]":
+            return tuple(self.value("str")[:2] for _ in range(r.randint(0, 4)))
+        if name == "Bool":
+            return r.random() < 0.5
         if name == "dict[int, int]":
             return frozenset({elem(): elem() for _ in range(r.randint(0, 4))}.items())
         if name == "set[int]":
@@ -49,6 +53,18 @@ class Model:
 
     def apply(self, name, a, ret):
         op = name.split("<")[0]
+        if op.startswith("sort"):
+            n, i = int(op.lstrip("sortbyrcd")), a[-1]
+            key, rev = SORTS[n]
+            caps = a[1:] if op.startswith("sortby") else a[1:-1]
+            if rev is None:
+                *caps, rev = caps
+            order = sorted(range(len(a[0])), key=lambda i: key(a[0][i], *caps), reverse=rev)
+            if op.startswith("sortby"):
+                return tuple(a[0][i] for i in order)
+            if not 0 <= i < len(order):
+                return i
+            return order[i] if op.startswith("sortsrc") else order.index(i)
         junk = lambda: self.unspecified((name, *a), ret)
         at = lambda s, i: s[i] if 0 <= i < len(s) else junk()
         d = lambda m: dict(m)
@@ -62,7 +78,8 @@ class Model:
             "has": lambda: a[1] in a[0], "pos": lambda: a[0].index(a[1]) if a[1] in a[0] else junk(),
             "count": lambda: a[0].count(a[1]), "repeat": lambda: (a[0],) * a[1],
             "max": lambda: max(a[0]) if a[0] else junk(), "min": lambda: min(a[0]) if a[0] else junk(),
-            "sorted": lambda: tuple(sorted(a[0])), "of_list": lambda: frozenset(a[0]),
+            "strlt": lambda: a[0] < a[1], "strdiff": lambda: next((i for i, (x, y) in enumerate(zip(*a)) if x != y), min(map(len, a))),
+            "of_list": lambda: frozenset(a[0]),
             "dlen": lambda: len(a[0]), "dhas": lambda: a[1] in d(a[0]), "dget": lambda: d(a[0])[a[1]] if a[1] in d(a[0]) else junk(),
             "dempty": lambda: frozenset(), "dupd": lambda: frozenset({**d(a[0]), a[1]: a[2]}.items()),
             "drem": lambda: frozenset((k, v) for k, v in a[0] if k != a[1]), "dkeys": lambda: frozenset(d(a[0])),
@@ -97,7 +114,7 @@ def compile_(e):
         z3.Z3_OP_AND: lambda *x: all(x), z3.Z3_OP_OR: lambda *x: any(x), z3.Z3_OP_NOT: lambda x: not x,
         z3.Z3_OP_EQ: lambda x, y: x == y, z3.Z3_OP_DISTINCT: lambda x, y: x != y, z3.Z3_OP_LE: lambda x, y: x <= y, z3.Z3_OP_LT: lambda x, y: x < y,
         z3.Z3_OP_GE: lambda x, y: x >= y, z3.Z3_OP_GT: lambda x, y: x > y, z3.Z3_OP_ADD: lambda *x: sum(x),
-        z3.Z3_OP_SUB: lambda x, *y: x - sum(y), z3.Z3_OP_UMINUS: lambda x: -x, z3.Z3_OP_TRUE: lambda: True, z3.Z3_OP_FALSE: lambda: False,
+        z3.Z3_OP_SUB: lambda x, *y: x - sum(y), z3.Z3_OP_UMINUS: lambda x: -x, z3.Z3_OP_IDIV: lambda x, y: x // y, z3.Z3_OP_MUL: lambda x, y: x * y, z3.Z3_OP_MOD: lambda x, y: x % y, z3.Z3_OP_TRUE: lambda: True, z3.Z3_OP_FALSE: lambda: False,
     }  # fmt: skip
     if k in ops:
         return lambda m, env: ops[k](*[f(m, env) for f in a])
@@ -106,11 +123,30 @@ def compile_(e):
     return lambda m, env: m.apply(name, [f(m, env) for f in a], ret)
 
 
+# (key, reverse) as Python code; the same keys as Z3 terms are in theory(). Many ties, to test stability.
+SORTS = [
+    (lambda x: x % 2, False), (lambda x: x % 2, True), (lambda x, c: x == c, False), (lambda x: (x == 1, -x), True),
+    (lambda x: len(x), True), (lambda x: x, False), (lambda x, c: x // 2 * c, None), (lambda x: x, False),
+]
+
+
+def sorts(w):
+    x, c = z3.Ints("x c")
+    pair = TupleT((BOOL, INT))
+    for i, (kty, key) in enumerate([(INT, x % 2), (INT, x % 2), (BOOL, x == c), (pair, w.make(pair, [x == 1, -x]))]):
+        w.sorted_by(INT, z3.Const("xs", w.sort(ListT(INT))), x, kty, key, z3.BoolVal(SORTS[i][1]))
+    s = z3.Const("s", w.sort(STR))
+    for kty, key, i in ((INT, w.th(STR).len(s), 4), (STR, s, 5)):
+        w.sorted_by(STR, z3.Const("ss", w.sort(ListT(STR))), s, kty, key, z3.BoolVal(SORTS[i][1]))
+    w.sorted_by(INT, z3.Const("xs", w.sort(ListT(INT))), x, INT, x / 2 * c, z3.Bool("r"))
+    w.sorted_by(INT, z3.Const("xs", w.sort(ListT(INT))), x, INT, x, z3.BoolVal(False))
+
+
 def theory():
     w = World({})
     for t in (ListT(INT), ListT(ListT(INT)), STR, DictT(INT, INT), SetT(INT)):
         w.th(t)
-    w.minmax("min"), w.minmax("max"), w.sorted_fn(), w.set_of_list(INT)
+    w.minmax("min"), w.minmax("max"), w.set_of_list(INT), sorts(w)
     from pyverus.vcgen import V
 
     from types import SimpleNamespace

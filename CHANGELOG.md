@@ -2,6 +2,20 @@
 
 Versions follow [semantic versioning](https://semver.org). Before 1.0, a new minor version may change what is accepted. A fix for accepting a *wrong* program is always listed under **Soundness**.
 
+## 0.4.0 - 2026-12-28
+
+### Added
+- `sorted(xs, key=..., reverse=...)` and `xs.sort(key=..., reverse=...)`, for lists of any type. Keys can be `int`, `bool`, `str` or tuples of these. Items with equal keys keep their original order, as in Python.
+- `sorted` and `sort` without a key for lists of `bool`, `str` and tuples, not only `int`.
+- `<`, `<=`, `>` and `>=` for strings and tuples.
+- `examples/07_sorting.py`.
+
+### Changed
+- Results of sorting short, known lists, such as `sorted([3, 1, 2]) == [1, 2, 3]`, are now usually proved.
+
+### Fixed
+- A possible crash of the whole program, caused by the `z3` package releasing memory too early. No released version is known to be affected.
+
 ## 0.3.0 - 2026-12-28
 
 ### Added

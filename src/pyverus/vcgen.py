@@ -17,7 +17,7 @@ from dataclasses import dataclass, replace
 import z3
 
 from .frontend import *
-from .smt import And, Implies, World, pick_triggers, quantify
+from .smt import And, Implies, MultiPattern, World, pick_triggers, quantify
 from .typesys import *
 
 TRUE, FALSE = z3.BoolVal(True), z3.BoolVal(False)
@@ -175,7 +175,7 @@ class Verifier:
 
     def fresh(self, name, ty, node):
         if self.binders:
-            self.err(node, "this expression is not allowed inside forall/exists/all/any, a comprehension or a @spec function")
+            self.err(node, "this expression is not allowed inside forall/exists/all/any, a comprehension, a sort key or a @spec function")
         return self.w.fresh(name, ty)
 
     def assume(self, fact):
@@ -781,6 +781,10 @@ class Verifier:
                 return t.sub(x, y)
             if isinstance(op, ast.GtE):
                 return t.sub(y, x)
+        if a.ty == b.ty and a.ty not in (INT, BOOL) and w.orderable(a.ty):  # strings and tuples
+            x, y = (a.term, b.term) if isinstance(op, (ast.Lt, ast.GtE)) else (b.term, a.term)
+            lt = w.less(a.ty, x, y)  # <= is "not >"
+            return z3.Not(lt) if isinstance(op, (ast.LtE, ast.GtE)) else lt
         for v in (a, b):
             if v.ty not in (INT, BOOL) and not isinstance(v.ty, UnionT):
                 self.err(n, f"ordering comparisons are not supported for {v.ty}")
@@ -943,7 +947,7 @@ class Verifier:
                 if tb is None:
                     self.err(trig, "triggers= takes a lambda with the same parameters as the quantifier")
                 ts = [self.ev(t).term for t in (tb.elts if isinstance(tb, ast.Tuple) else [tb])]
-                pats = [z3.MultiPattern(*ts)]
+                pats = [MultiPattern(*ts)]
         if pats is None and not pick_triggers([v.term for _, v in vs], body):
             self.hints.append((self.module, n, "Z3 has no trigger for this quantifier, so it rarely finds the values to use; mention xs[i] or a @spec function of the variables"))
         try:
@@ -1027,7 +1031,7 @@ class Verifier:
         inside = z3.And(0 <= j, j < m)
         self.assume(z3.If(size > 0, m <= size, m == 0))
         self.assume(z3.ForAll([j], z3.Implies(inside, z3.And(at(guard), at(keep), t.idx(r, j) == at(elem))), patterns=[t.idx(r, j), src(j)]))
-        self.assume(z3.ForAll([i, j], z3.Implies(z3.And(0 <= i, i < j, j < m), src(i) < src(j)), patterns=[z3.MultiPattern(src(i), src(j))]))
+        self.assume(z3.ForAll([i, j], z3.Implies(z3.And(0 <= i, i < j, j < m), src(i) < src(j)), patterns=[MultiPattern(src(i), src(j))]))
         pats = [dst(i)] + ([trig] if trig is not None else [p for p in pick_triggers([i], keep)])
         self.assume(z3.ForAll([i], z3.Implies(z3.And(guard, keep), z3.And(0 <= dst(i), dst(i) < m, src(dst(i)) == i)), patterns=pats))
 
@@ -1132,7 +1136,7 @@ class Verifier:
         if not hasattr(m, "keys"):
             f = m.keys = w.fn("dkeys", v.ty, m.sort, s.sort)
             d, k = z3.Const("m", m.sort), z3.Const("k", w.sort(v.ty.key))
-            w.ax("dkeys has", [d, k], s.has(f(d), k) == m.has(d, k), s.has(f(d), k), z3.MultiPattern(f(d), m.has(d, k)))
+            w.ax("dkeys has", [d, k], s.has(f(d), k) == m.has(d, k), s.has(f(d), k), MultiPattern(f(d), m.has(d, k)))
             w.ax("dkeys len", [d], s.len(f(d)) == m.len(d), f(d))
         return m.keys(v.term)
 
@@ -1155,7 +1159,7 @@ class Verifier:
                 return self.dsl_call(f.name, n, want)
             g = getattr(self, "py_" + f.name[3:], None)
             if g:
-                if n.keywords or any(isinstance(a, ast.Starred) for a in n.args):
+                if n.keywords and f.name != "py:sorted" or any(isinstance(a, ast.Starred) for a in n.args):
                     self.err(n, f"keyword and * arguments are not supported for {name}()")
                 return g(n, want)
         if isinstance(f, Opaque):
@@ -1571,8 +1575,81 @@ class Verifier:
         return V(self.spec_app(prelude().scope["seq_sum"], [v.term], {}, frozenset()), INT)
 
     def py_sorted(self, n, want):
-        v = self.ev_as(self.one(n), ListT(INT))
-        return V(self.w.sorted_fn()(v.term), ListT(INT))
+        v = self.ev(self.one(n), want)
+        if isinstance(v.ty, ListT) and has_unknown(v.ty):
+            v = self.coerce(v, self._want(want, ListT) or ListT(INT), n)
+        if not isinstance(v.ty, ListT):
+            self.err(n, f"sorted() of {v.ty} is not supported, only of lists" + (" (sets and dicts have no fixed order, so equal keys could end up in any order)" if isinstance(v.ty, (SetT, DictT)) else ""))
+        if not self.ghost and v.place and self.mutable(v.ty.elem):
+            self.err(n, f"sorted() would create a second list that shares the mutable elements of this {v.ty}; use .sort(), or sort a deepcopy")
+        return V(self.sort_term(v, n), v.ty)
+
+    def sort_term(self, v, n):
+        """The sorted version of the list v; n is the call to sorted() or .sort()."""
+        w, kws = self.w, {k.arg: k.value for k in n.keywords}
+        if set(kws) - {"key", "reverse"}:
+            self.err(n, "sorting takes only the keyword arguments key= and reverse=")
+        rev = V(FALSE, BOOL)
+        if "reverse" in kws:
+            rev = self.ev(kws["reverse"])
+            if rev.ty != BOOL:
+                self.err(kws["reverse"], f"reverse= must be a bool, found {rev.ty}")
+        x = z3.Const(w.name("elem"), w.sort(v.ty.elem))
+        key, knode = V(x, v.ty.elem), kws.get("key")
+        if knode is not None and not (isinstance(knode, ast.Constant) and knode.value is None):
+            if isinstance(knode, ast.Name):  # key=f means key=lambda x: f(x)
+                p = "<item>"
+                call = ast.Call(ast.Name(knode.id, ast.Load()), [ast.Name(p, ast.Load())], [])
+                lam = ast.Lambda(ast.arguments([], [ast.arg(p)], None, [], [], None, []), call)
+                for m in ast.walk(lam):
+                    if isinstance(m, (ast.expr, ast.arg)):
+                        ast.copy_location(m, knode)
+            else:
+                lam = knode
+            if not isinstance(lam, ast.Lambda):
+                self.err(knode, "write the key as a lambda, e.g. key=lambda x: x.name")
+            ps = self.params_of_lambda(lam)
+            if len(ps) != 1:
+                self.err(lam, "a sort key takes exactly one parameter")
+            x = self.raw(ps[0][0], v.ty.elem)
+            with self.bound([(ps[0][0], V(x, v.ty.elem))]), self.under(w.th(v.ty).has(v.term, x)):
+                key = self.ev(lam.body)
+        if key.term is None or not w.orderable(key.ty):
+            self.err(knode or n, f"values of type {key.ty} cannot be used for sorting; use int, bool, str or a tuple of these" + ("" if knode else ", for example with key="))
+
+        return w.sorted_by(v.ty.elem, v.term, x, key.ty, key.term, rev.term)
+
+    def key_reads(self, key, place):
+        """A sort key must not look at the list being sorted: Python shows it as empty meanwhile.
+        Other fields of the same object, as in self.items.sort(key=lambda i: self.weight[i]), are fine."""
+        params = {a.arg for a in key.args.args} if isinstance(key, ast.Lambda) else set()
+
+        def separate(b, attrs):
+            v = b.v
+            for (kind, k), a in zip(place.steps, attrs):
+                fields = self.w.classes[v.ty.name].fields if isinstance(v.ty, ClassT) else []
+                i = next((i for i, (f, _) in enumerate(fields) if f == a), None)
+                if kind != "field" or i is None:
+                    return False
+                if i != k:
+                    return True
+                v = self._step(v, (kind, k))
+            return False
+
+        def visit(m):
+            attrs, base = [], m
+            while isinstance(base, ast.Attribute):
+                attrs.insert(0, base.attr)
+                base = base.value
+            if isinstance(base, ast.Name):
+                b = self.st.env.get(base.id)
+                if b and base.id not in params and place.root in (base.id, b.borrow) and (b.borrow == place.root or not separate(b, attrs)):
+                    self.err(m, f"the sort key reads `{ast.unparse(m)}` while it is being sorted, and Python shows that list as empty meanwhile; use a copy")
+                return
+            for c in ast.iter_child_nodes(m):
+                visit(c)
+
+        visit(key)
 
     def py_all(self, n, want):
         return self.quantified_gen(self.one(n), True, n)
@@ -1690,7 +1767,7 @@ class Verifier:
             if isinstance(m, FuncInfo):
                 return self.user_call(m, v, n, want)
             self.err(n, f"cannot call {v.ty}.{name}: {m.why}" if m else f"{v.ty} has no method `{name}`")
-        if n.keywords:
+        if n.keywords and name != "sort":
             self.err(n, f"keyword arguments of .{name}() are not supported")
         if v.term is None:
             self.err(n, "method call on an empty literal")
@@ -1768,9 +1845,12 @@ class Verifier:
         return self._put(v, self._cut(t, v.term, t.pos(v.term, x)), n)
 
     def m_list_sort(self, v, t, n):
-        if v.ty != ListT(INT) or n.args:
-            self.err(n, "sort() is only supported for list[int], without a key")
-        return self._put(v, self.w.sorted_fn()(v.term), n)
+        if n.args:
+            self.err(n, "sort() takes only keyword arguments: key= and reverse=")
+        for k in n.keywords:
+            if v.place and k.arg == "key":
+                self.key_reads(k.value, v.place)
+        return self._put(v, self.sort_term(v, n), n)
 
     def m_list_copy(self, v, t, n):
         self._copyable(v, n)
