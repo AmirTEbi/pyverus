@@ -1,0 +1,138 @@
+"""Every axiom of the logical theory is a trusted statement about Python values.
+Here each one is evaluated on random *real* values, so a wrong axiom shows up as False."""
+import random
+
+import pytest
+import z3
+
+from pyverus.smt import World
+from pyverus.typesys import *
+
+INTS = range(-3, 7)
+
+
+class Model:
+    """Interprets the theory's functions with actual Python lists, dicts and sets."""
+
+    def __init__(self, rng):
+        self.rng, self.junk = rng, {}
+
+    def value(self, sort_name):
+        r = self.rng
+        name = sort_name.split("!")[0]
+        elem = lambda: r.randint(0, 2)
+        if name == "Int":
+            return r.choice(INTS)
+        if name == "str":
+            return tuple(r.choice([97, 98]) for _ in range(r.randint(0, 5)))
+        if name == "list[int]":
+            return tuple(elem() for _ in range(r.randint(0, 5)))
+        if name == "list[list[int]]":
+            return tuple(tuple(elem() for _ in range(r.randint(0, 2))) for _ in range(r.randint(0, 4)))
+        if name == "dict[int, int]":
+            return frozenset({elem(): elem() for _ in range(r.randint(0, 4))}.items())
+        if name == "set[int]":
+            return frozenset(elem() for _ in range(r.randint(0, 4)))
+        raise KeyError(name)
+
+    def all_values(self, sort_name):
+        """For quantifiers nested inside an axiom: enough values to decide them."""
+        name = sort_name.split("!")[0]
+        assert name == "Int", name
+        return INTS
+
+    def unspecified(self, key, sort_name):
+        """Outside its domain a function may return anything, but always the same thing."""
+        if key not in self.junk:
+            self.junk[key] = self.value(sort_name)
+        return self.junk[key]
+
+    def apply(self, name, a, ret):
+        op = name.split("<")[0]
+        junk = lambda: self.unspecified((name, *a), ret)
+        at = lambda s, i: s[i] if 0 <= i < len(s) else junk()
+        d = lambda m: dict(m)
+        ok = lambda s, i, j: 0 <= i <= j <= len(s)
+        return {
+            "len": lambda: len(a[0]), "idx": lambda: at(*a), "empty": lambda: (),
+            "push": lambda: a[0] + (a[1],),
+            "upd": lambda: a[0][: a[1]] + (a[2],) + a[0][a[1] + 1:] if 0 <= a[1] < len(a[0]) else self.same_len(name, a),
+            "cat": lambda: a[0] + a[1],
+            "slice": lambda: a[0][a[1]: a[2]] if ok(*a) else junk(),
+            "ext_eq": lambda: a[0] == a[1], "ext_eq_d": lambda: a[0] == a[1], "ext_eq_s": lambda: a[0] == a[1],
+            "has": lambda: a[1] in a[0], "pos": lambda: a[0].index(a[1]) if a[1] in a[0] else junk(),
+            "count": lambda: a[0].count(a[1]), "repeat": lambda: (a[0],) * a[1],
+            "max": lambda: max(a[0]) if a[0] else junk(), "min": lambda: min(a[0]) if a[0] else junk(),
+            "sorted": lambda: tuple(sorted(a[0])), "of_list": lambda: frozenset(a[0]),
+            "dlen": lambda: len(a[0]), "dhas": lambda: a[1] in d(a[0]), "dget": lambda: d(a[0])[a[1]] if a[1] in d(a[0]) else junk(),
+            "dempty": lambda: frozenset(), "dupd": lambda: frozenset({**d(a[0]), a[1]: a[2]}.items()),
+            "drem": lambda: frozenset((k, v) for k, v in a[0] if k != a[1]), "dkeys": lambda: frozenset(d(a[0])),
+            "slen": lambda: len(a[0]), "shas": lambda: a[1] in a[0], "sempty": lambda: frozenset(),
+            "sadd": lambda: a[0] | {a[1]}, "srem": lambda: a[0] - {a[1]}, "sunion": lambda: a[0] | a[1],
+            "sinter": lambda: a[0] & a[1], "sdiff": lambda: a[0] - a[1], "ssub": lambda: a[0] <= a[1],
+        }[op]()  # fmt: skip
+
+    def same_len(self, name, a):
+        return a[0]
+
+
+def compile_(e):
+    """Z3 term -> function(model, env), so that Z3 is not consulted for every sample."""
+    if z3.is_quantifier(e):
+        assert e.is_forall() and e.num_vars() == 1
+        body, sort = compile_(e.body()), e.var_sort(0).name()
+        return lambda m, env: all(body(m, [v, *env]) for v in m.all_values(sort))
+    if z3.is_var(e):
+        i = z3.get_var_index(e)
+        return lambda m, env: env[i]
+    k = e.decl().kind()
+    a = [compile_(c) for c in e.children()]
+    if k == z3.Z3_OP_IMPLIES:
+        return lambda m, env: not a[0](m, env) or a[1](m, env)
+    if k == z3.Z3_OP_ITE:
+        return lambda m, env: a[1](m, env) if a[0](m, env) else a[2](m, env)
+    if k == z3.Z3_OP_ANUM:
+        n = e.as_long()
+        return lambda m, env: n
+    ops = {
+        z3.Z3_OP_AND: lambda *x: all(x), z3.Z3_OP_OR: lambda *x: any(x), z3.Z3_OP_NOT: lambda x: not x,
+        z3.Z3_OP_EQ: lambda x, y: x == y, z3.Z3_OP_DISTINCT: lambda x, y: x != y, z3.Z3_OP_LE: lambda x, y: x <= y, z3.Z3_OP_LT: lambda x, y: x < y,
+        z3.Z3_OP_GE: lambda x, y: x >= y, z3.Z3_OP_GT: lambda x, y: x > y, z3.Z3_OP_ADD: lambda *x: sum(x),
+        z3.Z3_OP_SUB: lambda x, *y: x - sum(y), z3.Z3_OP_UMINUS: lambda x: -x, z3.Z3_OP_TRUE: lambda: True, z3.Z3_OP_FALSE: lambda: False,
+    }  # fmt: skip
+    if k in ops:
+        return lambda m, env: ops[k](*[f(m, env) for f in a])
+    assert k == z3.Z3_OP_UNINTERPRETED, e
+    name, ret = e.decl().name(), e.decl().range().name()
+    return lambda m, env: m.apply(name, [f(m, env) for f in a], ret)
+
+
+def theory():
+    w = World({})
+    for t in (ListT(INT), ListT(ListT(INT)), STR, DictT(INT, INT), SetT(INT)):
+        w.th(t)
+    w.minmax("min"), w.minmax("max"), w.sorted_fn(), w.set_of_list(INT)
+    from pyverus.vcgen import V
+
+    from types import SimpleNamespace
+
+    from pyverus.vcgen import Verifier
+
+    Verifier.keys_of(SimpleNamespace(w=w), V(w.th(DictT(INT, INT)).empty, DictT(INT, INT)))
+    return w.axioms
+
+
+AXIOMS = theory()
+
+
+@pytest.mark.parametrize("i", range(len(AXIOMS)), ids=[f"{i}-{n}" for i, (n, _) in enumerate(AXIOMS)])
+def test_axiom_is_true_of_python(i):
+    name, ax = AXIOMS[i]
+    rng = random.Random(i)
+    q = z3.is_quantifier(ax)
+    f = compile_(ax.body() if q else ax)
+    sorts = [ax.var_sort(j).name() for j in range(ax.num_vars())] if q else []
+    for _ in range(1500):
+        m = Model(rng)
+        vs = [m.value(x) for x in sorts]
+        assert f(m, vs[::-1]), f"axiom {name!r} is false for {vs}:\n{ax}"

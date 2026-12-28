@@ -1,0 +1,180 @@
+"""Random programs: what the verifier proves must be what CPython does.
+
+For each program we run CPython first. Then
+  * if it raised, the verifier must report an error;
+  * otherwise a *wrong* claim about the result must be rejected (soundness), and
+    the right claim should be proved when there are no loops (usefulness)."""
+import random
+
+import pytest
+from util import check
+
+from pyverus.runtime import verify  # noqa: F401  (the programs are executed without decorators)
+
+N_BATCHES, PER_BATCH = 24, 12
+
+
+class Gen:
+    def __init__(self, seed):
+        self.r = random.Random(seed)
+        self.loops = False
+        self.n = 0
+
+    def lit(self):
+        return str(self.r.choice([-7, -3, -2, -1, 0, 1, 2, 3, 5, 10]))
+
+    def int_(self, d=2):
+        r = self.r
+        if d == 0:
+            return r.choice(["a", "b", self.lit()])
+        e = lambda: self.int_(d - 1)
+        return r.choice([
+            lambda: f"({e()} {r.choice(['+', '-', '*'])} {e()})", lambda: f"({e()} {r.choice(['//', '%'])} {e()})",
+            lambda: f"(-{e()})", lambda: f"abs({e()})", lambda: f"min({e()}, {e()})", lambda: f"max({e()}, {e()})",
+            lambda: f"({e()} if {self.bool_(d - 1)} else {e()})", lambda: "len(xs)", lambda: "xs[0]", lambda: "xs[-1]",
+            lambda: f"xs[{r.choice(['1', '-2', 'a', 'b'])}]", lambda: f"xs.count({e()})", lambda: "sum(xs)", lambda: "len(st)", lambda: "len(d)",
+            lambda: f"d[{e()}]", lambda: f"d.get({e()}, {e()})", lambda: f"({e()} >> 1)", lambda: f"({e()} << 2)", lambda: f"(~{e()})",
+            lambda: f"int({self.bool_(d - 1)})", lambda: "ord(s[0])", lambda: "len(s)", lambda: f"({r.choice('ab')} ** 2)",
+            lambda: "max(xs)", lambda: "min(xs)", lambda: "xs.index(a)", self.lit, lambda: "a", lambda: "b",
+        ])()  # fmt: skip
+
+    def bool_(self, d=1):
+        r, e = self.r, lambda: self.int_(max(d - 1, 0))
+        return r.choice([
+            lambda: f"({e()} {r.choice(['<', '<=', '==', '!=', '>', '>='])} {e()})", lambda: f"({e()} < {e()} <= {e()})",
+            lambda: f"({e()} in xs)", lambda: f"({e()} not in st)", lambda: f"({e()} in d)",
+            lambda: f"({self.bool_(0)} and {self.bool_(0)})" if d else "True", lambda: f"({self.bool_(0)} or {self.bool_(0)})" if d else "False",
+            lambda: f"(not {self.bool_(0)})" if d else "(a == b)", lambda: "all(x > 0 for x in xs)", lambda: "any(x == a for x in xs)",
+            lambda: f"({r.choice(['s', repr('ab')])} == s[:2])" if d else "(s == 'ab')", lambda: "('a' in s)", lambda: "s.startswith('a')",
+            lambda: "bool(xs)",
+        ])()  # fmt: skip
+
+    def list_(self):
+        r, e = self.r, lambda: self.int_(1)
+        return r.choice([
+            lambda: f"xs + [{e()}]", lambda: f"[{e()}, {e()}]", lambda: "xs[1:]", lambda: "xs[:-1]", lambda: "xs[:2] + xs[2:]", lambda: "xs.copy()",
+            lambda: f"[x + {self.lit()} for x in xs]", lambda: f"[{e()}] * 3", lambda: "sorted(xs)", lambda: "[i * i for i in range(3)]",
+            lambda: "[i for i in range(1, 4)]", lambda: "list(range(5, 0, -2))",
+        ])()  # fmt: skip
+
+    def stmt(self, depth):
+        r, e = self.r, lambda: self.int_(r.choice([0, 1, 1, 2]))
+        self.n += 1
+        k = f"k{self.n}"
+        opts = [
+            lambda: [f"{r.choice('ab')} = {e()}"], lambda: [f"{r.choice('ab')} = {e()}"], lambda: [f"{r.choice('ab')} {r.choice(['+=', '-=', '*='])} {e()}"],
+            lambda: ["a, b = b, a"], lambda: [f"a, b = {e()}, {e()}"], lambda: [f"xs = {self.list_()}"], lambda: [f"xs.append({e()})"],
+            lambda: [f"a = xs.pop({r.choice(['', '0', '-1', '1'])})"], lambda: [f"xs[{r.choice(['0', '-1', 'a', '1'])}] = {e()}"], lambda: [f"xs.insert({r.choice(['0', '1'])}, {e()})"],
+            lambda: ["xs[0], xs[1] = xs[1], xs[0]"], lambda: ["xs[0] += 1"], lambda: ["xs.reverse()"], lambda: ["xs.sort()"], lambda: ["del xs[0]"], lambda: [f"xs.remove({e()})"],
+            lambda: [f"xs += [{e()}]"], lambda: [f"ys{k} = xs", f"ys{k}.append({self.lit()})", f"xs = ys{k}"],
+            lambda: [f"st.add({e()})"], lambda: [f"st.discard({e()})"], lambda: ["st = set(xs)"], lambda: [f"st = st {r.choice('|&-')} {{1, 2}}"], lambda: [f"st.remove({e()})"],
+            lambda: [f"d[{e()}] = {e()}"], lambda: [f"del d[{e()}]"], lambda: [f"a = d.pop({e()})"], lambda: ["s = s + 'b'"], lambda: ["s = s[1:]"], lambda: ["s = 'x' + s"],
+        ]  # fmt: skip
+        if depth:
+            opts += [lambda: [f"if {self.bool_()}:", *self.block(depth - 1), "else:", *self.block(depth - 1)]] * 4
+            if self.loops:
+                opts += [
+                    lambda: [f"for {k} in range({r.choice(['2', 'len(xs)', '3, 0, -1'])}):", *self.block(depth - 1, k)],
+                    lambda: [f"for {k} in xs.copy():", *self.block(depth - 1, k)],
+                    lambda: [f"for {k} in {{1, 2}}:", *self.block(depth - 1, k)],
+                    lambda: [f"{k} = 2", f"while {k} > 0:", f"    decreases({k})", f"    {k} -= 1", *self.block(depth - 1, k)],
+                ] * 3
+        return r.choice(opts)()
+
+    def block(self, depth, k=None):
+        lines = [x for _ in range(self.r.randint(1, 3)) for x in self.stmt(depth)]
+        if k:
+            lines.append(f"a = {k}")
+            if self.r.random() < 0.4:
+                lines = [f"if {self.bool_()}:", f"    {self.r.choice(['break', 'continue'])}", *lines]
+        return ["    " + x for x in lines]
+
+
+INPUTS = dict(a=[-2, 0, 1, 3], b=[-3, 0, 2, 4], xs=[[], [1], [3, 1], [2, 0, 2], [1, 2, 3, 1]], d=[{}, {1: 2}, {0: 5, 3: -1}], st=[set(), {1}, {0, 2, 3}], s=["", "a", "ab", "xab"])
+TYPES = dict(a="int", b="int", xs="list[int]", d="dict[int, int]", st="set[int]", s="str")
+RET = "return (a, b, xs, d, st, s)"
+SHOWN = ("a", "b", "xs", "d", "st", "s")
+
+
+def lit(v):
+    return "set()" if v == set() and isinstance(v, set) else repr(v)
+
+
+def wrong(r, v):
+    if isinstance(v, int):
+        return v + r.choice([-1, 1])
+    if isinstance(v, list):
+        return r.choice([v + [0], v[:-1] if v else [1], [v[0] + 1] + v[1:] if v else [0]])
+    if isinstance(v, dict):
+        return {**v, 77: 0} if r.random() < 0.5 or not v else {k: x + 1 for k, x in v.items()}
+    if isinstance(v, set):
+        return v ^ {1}
+    return v + "a" if r.random() < 0.5 or not v else v[1:]
+
+
+def one(seed, tmp_path):
+    g = Gen(seed)
+    r = g.r
+    g.loops = r.random() < 0.4
+    body = [x for _ in range(r.randint(1, 4)) for x in g.stmt(2)]
+    inp = {k: r.choice(v) for k, v in INPUTS.items()}
+    src = "\n".join("    " + x for x in [*body, RET])
+    plain = "\n".join(x for x in src.splitlines() if "decreases(" not in x)
+    ns: dict = {}
+    exec(f"def f({', '.join(TYPES)}):\n{plain}", ns)
+    import copy
+
+    try:
+        res = dict(zip(SHOWN, ns["f"](**copy.deepcopy(inp))))
+        if any(isinstance(v, int) and abs(v) > 10**12 for v in res.values()):
+            return "skip"
+    except (IndexError, KeyError, ZeroDivisionError, ValueError):
+        res = None
+    # The function owns its inputs: it starts from copies of parameters pinned by `requires`.
+    params = ", ".join(f"{k}0: {t}" for k, t in TYPES.items())
+    pins = "\n".join(f"    requires({k}0 == {lit(v)})" for k, v in inp.items())
+    start = "\n".join(f"    {k}: {t} = {k}0{'.copy()' if k in ('xs', 'd', 'st') else ''}" for k, t in TYPES.items())
+    ret = "tuple[" + ", ".join(TYPES.values()) + "]"
+
+    def claim(vals):
+        es = "\n".join(f"    ensures(lambda r: r[{SHOWN.index(k)}] == {lit(v)})" for k, v in vals.items())
+        return f"@verify\ndef f({params}) -> {ret}:\n{pins}\n{es}\n{start}\n{src}\n"
+
+    if res is None:
+        code = claim({})
+        ok, msgs = check(tmp_path, code)
+        assert not ok, f"seed {seed}: CPython raises, but this was verified:\n{code}"
+        return "raises"
+    k = r.choice(SHOWN)
+    code = claim({k: wrong(r, res[k])})
+    ok, msgs = check(tmp_path, code)
+    assert not ok, f"seed {seed}: UNSOUND, proved a wrong result (real: {res}):\n{code}"
+    if g.loops:
+        return "loop"
+    ok, msgs = check(tmp_path, claim(res))
+    return "proved" if ok else "unproved: " + msgs[0] + "\n" + src
+
+
+@pytest.mark.parametrize("batch", range(N_BATCHES))
+def test_agrees_with_cpython(batch, tmp_path):
+    out = [one(batch * 1000 + i, tmp_path) for i in range(PER_BATCH)]
+    good, bad = out.count("proved"), [x for x in out if x.startswith("unproved")]
+    # Rejecting more than Python does is allowed (e.g. xs[i] with negative i), but should be the exception.
+    assert len(bad) <= max(3, good), "\n\n".join(bad)
+
+
+if __name__ == "__main__":
+    import collections
+    import pathlib
+    import sys
+    import tempfile
+
+    lo, hi = map(int, sys.argv[1:3])
+    with tempfile.TemporaryDirectory() as d:
+        c = collections.Counter()
+        for i in range(lo, hi):
+            o = one(i, pathlib.Path(d))
+            c[o.split("\n")[0]] += 1
+            if o.startswith("unproved") and "-v" in sys.argv:
+                print(i, o, "\n")
+        print(c)

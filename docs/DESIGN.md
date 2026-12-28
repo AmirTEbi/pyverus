@@ -1,0 +1,84 @@
+# Design
+
+## Pipeline
+
+```
+source ──► frontend.py ──► vcgen.py ──────────► solve.py ──► report (cli.py)
+           names, types,    symbolic execution,   Z3 on each
+           contracts        ownership rules       obligation
+                                 │
+                              smt.py: how Python values look in logic
+```
+
+| File (`src/pyverus/`) | Role | Counterpart in Verus |
+|---|---|---|
+| `runtime.py` | decorators; removes ghost code at import | `builtin_macros`, ghost erasure |
+| `frontend.py`, `typesys.py` | name resolution, types, contracts, call graph | `rust_verify`, rustc |
+| `vcgen.py` | proof obligations, ownership, termination | `vir` |
+| `smt.py` | axioms for lists, dicts, sets; trigger selection | `vstd`, `vir/prelude`, `triggers_auto` |
+| `solve.py` | solver settings, counterexamples | `air` |
+| `prelude.py`, `lib.py` | definition of `sum`; lemmas | `vstd` |
+
+## Taken from Verus
+
+- Three kinds of function: `@verify` (exec), `@spec`, `@proof`.
+- Modular checking: a call uses only the contract of the callee.
+- Containers are uninterpreted types with quantified axioms. Z3 uses quantifiers only through triggers (MBQI is off).
+- Recursive specifications unfold a limited number of times ("fuel").
+- Termination through `decreases`, with lexicographic order and a size measure for recursive data.
+- Nonlinear arithmetic is off at first. Here it is tried again with it on if a goal fails.
+
+## Different, because Python is not Rust
+
+**Ownership.** Verus relies on Rust's borrow checker, which guarantees that nobody else can change your data. Python has no such guarantee, so `vcgen.py` enforces a small version of it:
+
+- Assigning, storing or returning a mutable variable moves it. The old name is dead.
+- Reading a mutable part of something (`row = grid[0]`, `for row in grid`) gives a read-only alias that dies when the owner changes.
+- Parameters belong to the caller. They are read-only unless listed in `modifies`.
+- An argument being modified may not overlap with another argument.
+
+With these rules a mutable object can be modelled as a plain value, without a model of memory.
+
+**Integers** are unbounded, as in Python, so there are no overflow obligations. `//` and `%` round towards minus infinity.
+
+**Dict order.** `for k in d` visits keys in an unknown order. This is weaker than Python, which promises insertion order, but safe.
+
+**Exceptions** are something to rule out, not a form of control flow.
+
+## What you have to trust
+
+A result of "verified" means the contract holds, provided that:
+
+1. pyverus itself is correct, including the axioms in `smt.py`, and so is Z3.
+2. Functions marked `@trusted` meet their contracts, and every `assume` is true. Both are listed in the output.
+3. Unverified code that calls verified functions respects their contracts: the annotated types, the `requires` clauses, and no aliasing between arguments. Nothing checks this at run time.
+4. Nobody replaces functions or classes at run time (monkeypatching).
+5. The program does not run out of memory or stack. Python's recursion limit is not modelled.
+
+pyverus is a young tool and has not been reviewed by verification experts. Do not rely on it for safety-critical code.
+
+## How pyverus is tested
+
+| Suite | Question |
+|---|---|
+| `test_rejects.py` | Are 101 wrong, unsafe or unsupported programs rejected, for the right reason? |
+| `test_axioms.py` | Is each axiom for lists, strings, dicts and sets true of random real Python values? |
+| `test_differential.py` | On random programs, does the verifier ever contradict CPython? |
+| `test_consistency.py` | Do the known facts ever prove `False`, which would make every proof worthless? |
+| `test_accepts.py` | Are correct programs proved? |
+| `test_cli.py` | Do the command line and the erased programs behave? |
+
+`python tests/test_differential.py 0 500` runs more random programs. The axioms about the size measure (`rank`) are not covered by `test_axioms.py`; they are few and follow Verus' `height` axioms.
+
+## Known gaps, and possible next steps
+
+- Generic classes, `Optional[T]` for a type parameter `T`, inheritance.
+- `try`/`except`; sorting with a key; sorting anything but `list[int]`; string ordering.
+- Comprehensions with `if`.
+- Concrete results of `sort()` are often not proved, although the general facts (sorted, same items) are.
+- `float`: this would need either real-number approximations, which are unsound, or Z3's slow exact floats.
+- Editor integration. `pyverus check --json` has what a VS Code extension would need.
+
+## Related work
+
+[Nagini](https://github.com/marcoeilers/nagini) is an established research verifier for Python with a permission-based memory model. It can handle shared mutable data and concurrency, which pyverus rejects. [CrossHair](https://github.com/pschanely/CrossHair) searches for counterexamples to Python contracts instead of proving them, and accepts more of the language.

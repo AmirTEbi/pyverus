@@ -1,0 +1,20 @@
+"""A deliberately wrong binary search. Copy to a .py file and run `pyverus check` on it."""
+from pyverus import *
+
+
+@verify
+def find(xs: list[int], target: int) -> int:
+    requires(forall(lambda i, j: implies(0 <= i <= j < len(xs), xs[i] <= xs[j])))
+    ensures(lambda r: implies(r >= 0, xs[r] == target))
+    lo, hi = 0, len(xs)
+    while lo <= hi:  # bug: should be lo < hi
+        invariant(0 <= lo and hi <= len(xs))
+        decreases(hi - lo + 1)
+        mid = (lo + hi) // 2
+        if xs[mid] == target:
+            return mid
+        if xs[mid] < target:
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return -1

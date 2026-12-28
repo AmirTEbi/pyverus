@@ -1,0 +1,156 @@
+# A guide to pyverus
+
+No background in verification is needed. You need to be comfortable reading Python.
+
+## 1. The idea
+
+A test checks one input. A verifier checks all of them at once, by treating the function as a piece of mathematics.
+
+It needs two things from you:
+
+1. **A contract**: what the function requires and what it promises.
+2. **Hints** in places where a machine cannot see why the promise holds. Loops are the main case.
+
+pyverus turns the function into many small logical questions, such as "given what is known here, is `i < len(xs)` always true?". It sends them to [Z3](https://github.com/Z3Prover/z3), a program that answers such questions. If every answer is yes, the function is verified.
+
+## 2. Contracts
+
+```python
+@verify
+def average(a: int, b: int) -> int:
+    requires(a <= b)
+    ensures(lambda m: a <= m <= b)
+    return a + (b - a) // 2
+```
+
+- `requires(...)` is an assumption. pyverus checks it at every call from verified code.
+- `ensures(lambda result: ...)` is a promise about the return value.
+
+Even without a contract, pyverus proves that a `@verify` function never crashes with an index error, a missing key, a division by zero or an unexpected `None`, and that it always finishes.
+
+**A proof is only as good as its contract.** A sorting function that promises only "the result is sorted" can return `[]` and be verified. You also need "the result contains the same items": `permutation(result, xs)`.
+
+**Callers see only the contract**, never the body. If a caller needs a fact about the result, the contract has to state it.
+
+## 3. When it fails
+
+[examples/broken.py.txt](../examples/broken.py.txt) is a binary search with a classic mistake. pyverus reports:
+
+```
+error: index may be out of range (pyverus requires 0 <= index < len)
+  --> find.py:14:12
+   |
+14 |         if xs[mid] == target:
+   |            ^^^^^^^
+  possible counterexample (Z3's best guess, may be spurious):
+    xs = [0]
+    target = 0
+    lo = 1
+    hi = 1
+    mid = 1
+```
+
+With one element, the search can reach `lo == hi == 1` and read past the end. The loop should say `lo < hi`.
+
+**An error does not always mean a bug.** It means "I could not prove this". There are three possible causes:
+
+| Cause | What to do |
+|---|---|
+| The code is wrong | Fix the code |
+| The contract is wrong or too weak | Fix the contract, often a missing `requires` |
+| Both are right, but the proof needs a hint | Add an invariant, an `assert` or a lemma |
+
+The counterexample helps you decide. If those values can really occur, it is a bug. If they cannot, pyverus is missing a fact that you know: write it down as an invariant.
+
+## 4. Loops
+
+pyverus does not know how often a loop runs, so it forgets everything about the variables the loop changes, except what you state as an **invariant**: something true before the loop and after every iteration.
+
+```python
+@verify
+def total(xs: list[int]) -> int:
+    ensures(lambda r: r == sum(xs))
+    acc = 0
+    for x in xs:
+        invariant(lambda k: acc == sum(xs[:k]))
+        acc += x
+    return acc
+```
+
+How to find one: ask "what is true halfway through?". Here, after `k` items, `acc` is the sum of the first `k`. When the loop ends `k` is `len(xs)`, which gives the promise.
+
+- In `for i in range(...)`, you can use `i` directly. It means the next value to be processed.
+- In any `for` loop, `lambda k:` receives the number of finished iterations. For dicts and sets it receives the set of keys already seen.
+- A `while` loop also needs `decreases(...)`: a number that gets smaller each time and is never negative, which shows that the loop ends. A common choice is `decreases(hi - lo)`.
+
+## 5. Changing things
+
+A function that changes an argument must say so. `old(...)` is the value from before the call.
+
+```python
+@verify
+def push(xs: list[int], x: int) -> None:
+    modifies(xs)
+    ensures(xs == old(xs) + [x])
+    xs.append(x)
+```
+
+In Python, two names can refer to the same list, and changing one silently changes the other. pyverus prevents this with one rule: **a mutable object has one owner.**
+
+```python
+a = [1]
+b = a          # b takes over the list; using `a` after this is an error
+b = a.copy()   # fine: now there are two lists
+```
+
+If a message says something "would create an alias" or "was handed over", make a copy, or keep using one name.
+
+## 6. Specification functions and lemmas
+
+When a contract needs a concept that Python lacks, define it with `@spec`. These functions are mathematics and never run.
+
+```python
+@spec
+def fib(n: int) -> int:
+    decreases(n)
+    return n if n <= 1 else fib(n - 1) + fib(n - 2)
+```
+
+If Z3 cannot see a fact by itself, prove it separately with `@proof`. The body is the argument. Calling the lemma on something smaller is a proof by induction.
+
+```python
+@proof
+def triangle_formula(n: int) -> None:
+    requires(n >= 0)
+    ensures(2 * triangle(n) == n * (n + 1))
+    decreases(n)
+    if n > 0:
+        triangle_formula(n - 1)                                 # true for n-1 ...
+        assert_nonlinear(n * (n + 1) == (n - 1) * n + 2 * n)    # ... so true for n
+```
+
+Then call `triangle_formula(n)` wherever you need the fact.
+
+## 7. Tools for difficult proofs
+
+Try them in this order.
+
+1. `assert something` adds a stepping stone. Move it around to find the exact point where pyverus loses track.
+2. `with prove(P):` contains the reasoning for `P`. `with prove(forall(lambda i: ...)) as i:` lets you argue about one arbitrary `i`.
+3. `assert_nonlinear(goal, *facts)` is for multiplying variables, which Z3 finds hard. It uses only the facts you list.
+4. `reveal_with_fuel(f, 5)` unfolds a recursive `@spec` function up to 5 levels. The default is 2.
+5. `choose(lambda k: P(k))` gives you a value for which `P` holds, if one exists.
+6. `assume(P)` believes `P` without proof. Use it to test whether `P` is the missing piece, then remove it. pyverus lists every remaining `assume`.
+
+## 8. Differences from ordinary Python
+
+- `xs[i]` needs `0 <= i < len(xs)`. A negative position is allowed only as a literal, such as `xs[-1]`.
+- Slices need `0 <= start <= stop <= len`. Python quietly shortens a slice that is too long; pyverus asks you to rule it out.
+- A loop variable cannot be used after its loop.
+- Calls that change something (`xs.pop()`) must be a statement of their own or `x = xs.pop()`.
+- `raises(ValueError, condition)` states when a function may raise. Callers must show that the condition is false.
+- Inside contracts nothing is checked for crashes: an out-of-range `xs[i]` there is just an unknown value. Write the bounds in, as in `implies(0 <= i < len(xs), ...)`.
+
+## 9. Where to start
+
+Work through `examples/` in order. For practice, delete an invariant from `02_search_and_sort.py` and see what the error says, then try to write it back yourself.

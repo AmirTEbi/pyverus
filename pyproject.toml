@@ -1,0 +1,20 @@
+[project]
+name = "pyverus"
+version = "0.1.0"
+description = "A static verifier for a subset of Python, modelled on Verus"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["z3-solver>=4.13"]
+
+[project.scripts]
+pyverus = "pyverus.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-xdist>=3"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
