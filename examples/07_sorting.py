@@ -1,4 +1,4 @@
-"""Sorting with a key: records, several criteria, ties, and what callers can rely on."""
+"""Sorting, min and max with a key: records, dicts, several criteria, ties, and what callers can rely on."""
 from dataclasses import dataclass
 
 from pyverus import *
@@ -57,8 +57,31 @@ def closest(xs: list[int], target: int) -> int:
     return sorted(xs, key=lambda x: abs(x - target))[0]
 
 
+# Dicts: equal values could come in any order, so ties are broken with the (unique) dict key.
+@verify
+def ranking(score: dict[str, int]) -> list[tuple[str, int]]:
+    ensures(lambda r: r == sorted(score.items(), key=lambda kv: (-kv[1], kv[0])))
+    ensures(lambda r: len(r) == len(score) and all(k in score and score[k] == v for k, v in r))
+    return sorted(score.items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+@verify
+def winner(score: dict[str, int]) -> str | None:
+    ensures(lambda r: iff(r is None, len(score) == 0))
+    ensures(lambda r: r is None or r in score and all(score[k] <= score[r] for k in score))
+    return max(score, key=lambda k: score[k], default=None)
+
+
+@verify
+def position_of_smallest(xs: list[int]) -> int:
+    requires(len(xs) > 0)
+    ensures(lambda i: 0 <= i < len(xs) and all(xs[i] <= x for x in xs))
+    return min(range(len(xs)), key=lambda i: xs[i])
+
+
 if __name__ == "__main__":
     team = [Person("Ann", 31), Person("Bo", 45), Person("Cy", 31)]
     print(by_age(team), oldest(team).name, closest([1, 8, 12], 9))
     rank(team)
     print([p.name for p in team], by_score(["a", "b"], {"a": 1, "b": 2}))
+    print(ranking({"x": 1, "b": 7, "a": 7}), winner({"x": 1, "y": 3}), winner({}), position_of_smallest([4, 2, 9]))

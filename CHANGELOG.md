@@ -2,6 +2,14 @@
 
 Versions follow [semantic versioning](https://semver.org). Before 1.0, a new minor version may change what is accepted. A fix for accepting a *wrong* program is always listed under **Soundness**.
 
+## 0.5.0 - 2026-12-28
+
+### Added
+- `sorted` for dicts and sets: `sorted(d)`, `sorted(d.items())`, `sorted(d.values())` and `sorted(s)`, also with `key=` and `reverse=`. If items can have equal keys, their order is treated as unknown.
+- `min` and `max` with `key=` and `default=`. With equal keys they return the first item, as in Python.
+- `min` and `max` of strings, tuples, dicts, sets, `d.items()` and `d.values()`.
+- `sorted`, `min` and `max` over `range`, `enumerate`, `zip`, `reversed` and generator expressions, for example `min(range(len(xs)), key=lambda i: xs[i])`.
+
 ## 0.4.0 - 2026-12-28
 
 ### Added

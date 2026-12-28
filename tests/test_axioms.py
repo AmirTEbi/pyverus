@@ -29,6 +29,10 @@ class Model:
             return tuple(elem() for _ in range(r.randint(0, 5)))
         if name == "list[list[int]]":
             return tuple(tuple(elem() for _ in range(r.randint(0, 2))) for _ in range(r.randint(0, 4)))
+        if name == "tuple[int, int]":
+            return elem(), elem()
+        if name == "list[tuple[int, int]]":
+            return tuple((elem(), elem()) for _ in range(r.randint(0, 4)))
         if name == "list[str]":
             return tuple(self.value("str")[:2] for _ in range(r.randint(0, 4)))
         if name == "Bool":
@@ -78,6 +82,8 @@ class Model:
             "has": lambda: a[1] in a[0], "pos": lambda: a[0].index(a[1]) if a[1] in a[0] else junk(),
             "count": lambda: a[0].count(a[1]), "repeat": lambda: (a[0],) * a[1],
             "max": lambda: max(a[0]) if a[0] else junk(), "min": lambda: min(a[0]) if a[0] else junk(),
+            "slist": lambda: shuffled(*a), "spos": lambda: shuffled(a[0], a[1]).index(a[2]) if a[2] in a[0] else junk(),
+            "ditems": lambda: tuple((k, d(a[0])[k]) for k in shuffled(frozenset(d(a[0])), a[1])), "dvalues": lambda: tuple(d(a[0])[k] for k in shuffled(frozenset(d(a[0])), a[1])),
             "strlt": lambda: a[0] < a[1], "strdiff": lambda: next((i for i, (x, y) in enumerate(zip(*a)) if x != y), min(map(len, a))),
             "of_list": lambda: frozenset(a[0]),
             "dlen": lambda: len(a[0]), "dhas": lambda: a[1] in d(a[0]), "dget": lambda: d(a[0])[a[1]] if a[1] in d(a[0]) else junk(),
@@ -90,6 +96,13 @@ class Model:
 
     def same_len(self, name, a):
         return a[0]
+
+
+def shuffled(s, order):
+    """The set s in one of its possible orders."""
+    xs = sorted(s)
+    random.Random(order).shuffle(xs)
+    return tuple(xs)
 
 
 def compile_(e):
@@ -118,6 +131,11 @@ def compile_(e):
     }  # fmt: skip
     if k in ops:
         return lambda m, env: ops[k](*[f(m, env) for f in a])
+    if k == z3.Z3_OP_DT_CONSTRUCTOR:
+        return lambda m, env: tuple(f(m, env) for f in a)
+    if k == z3.Z3_OP_DT_ACCESSOR:
+        n = next(j for j in range(2) if e.arg(0).sort().accessor(0, j).eq(e.decl()))
+        return lambda m, env: a[0](m, env)[n]
     assert k == z3.Z3_OP_UNINTERPRETED, e
     name, ret = e.decl().name(), e.decl().range().name()
     return lambda m, env: m.apply(name, [f(m, env) for f in a], ret)
@@ -153,7 +171,11 @@ def theory():
 
     from pyverus.vcgen import Verifier
 
-    Verifier.keys_of(SimpleNamespace(w=w), V(w.th(DictT(INT, INT)).empty, DictT(INT, INT)))
+    ty = DictT(INT, INT)
+    d = z3.Const("d", w.sort(ty))
+    keys = Verifier.keys_of(SimpleNamespace(w=w), V(d, ty))
+    for what in ("items", "values"):
+        w.dict_list(ty, d, keys, z3.IntVal(0), what)
     return w.axioms
 
 

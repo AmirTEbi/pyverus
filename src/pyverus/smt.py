@@ -544,6 +544,45 @@ class World:
             self.ax("of_list len", [s], st.len(f(s)) <= lt.len(s), f(s))
         return st.of_list
 
+    # -- the elements of sets and dicts, in some order
+    def set_list(self, ety, xs, order):
+        """The elements of the set xs as a list. `order` is a number standing for one of the
+        possible orders: Python promises none for sets, and equal dicts can have different ones."""
+        lt, st = self.th(ListT(ety)), self.th(SetT(ety))
+        if not hasattr(st, "to_list"):
+            I = z3.IntSort()
+            f = st.to_list = self.fn("slist", st.ty, st.sort, I, lt.sort)
+            pos = st.list_pos = self.fn("spos", st.ty, st.sort, I, self.sort(ety), I)
+            a, x, o, i = z3.Const("a", st.sort), z3.Const("x", self.sort(ety)), z3.Int("o"), z3.Int("i")
+            r, MP = f(a, o), MultiPattern
+            ax = lambda n, *q: self.ax("slist " + n, *q)
+            ax("len", [a, o], lt.len(r) == st.len(a), r)
+            ax("idx", [a, o, i], Implies(z3.And(0 <= i, i < st.len(a)), z3.And(st.has(a, lt.idx(r, i)), pos(a, o, lt.idx(r, i)) == i)), lt.idx(r, i))
+            ax("pos", [a, o, x], Implies(st.has(a, x), z3.And(0 <= pos(a, o, x), pos(a, o, x) < st.len(a), lt.idx(r, pos(a, o, x)) == x)), MP(r, st.has(a, x)))
+            ax("has", [a, o, x], lt.has(r, x) == st.has(a, x), lt.has(r, x), MP(r, st.has(a, x)))
+            ax("count", [a, o, x], lt.count(r, x) == z3.If(st.has(a, x), 1, 0), lt.count(r, x))
+        return st.to_list(xs, order)
+
+    def dict_list(self, ty, d, keys, order, what):
+        """list(d.items()) or list(d.values()), in the same order as set_list(keys, order)."""
+        m, ks = self.th(ty), self.set_list(ty.key, keys, order)
+        ety = TupleT((ty.key, ty.val)) if what == "items" else ty.val
+        lt, kt = self.th(ListT(ety)), self.th(ListT(ty.key))
+        if not hasattr(m, what):
+            I = z3.IntSort()
+            f = self.fn("d" + what, ty, m.sort, I, lt.sort)
+            setattr(m, what, f)
+            c, k, o, i = z3.Const("m", m.sort), z3.Const("k", self.sort(ty.key)), z3.Int("o"), z3.Int("i")
+            pos, dk = self.th(SetT(ty.key)).list_pos, lambda e: z3.substitute(keys, (d, e))
+            kl = self.set_list(ty.key, dk(c), o)
+            entry = lambda q: self.make(ety, [q, m.get(c, q)]) if what == "items" else m.get(c, q)
+            r, ax = f(c, o), lambda n, *q: self.ax(f"d{what} {n}", *q)
+            ax("len", [c, o], lt.len(r) == m.len(c), r)
+            ax("idx", [c, o, i], Implies(z3.And(0 <= i, i < m.len(c)), z3.And(m.has(c, kt.idx(kl, i)), lt.idx(r, i) == entry(kt.idx(kl, i)))), lt.idx(r, i))
+            at = pos(dk(c), o, k)
+            ax("pos", [c, o, k], Implies(m.has(c, k), z3.And(0 <= at, at < m.len(c), kt.idx(kl, at) == k, lt.idx(r, at) == entry(k))), MultiPattern(r, m.has(c, k)))
+        return getattr(m, what)(d, order)
+
     # -- strings are sequences of character codes
     def char(self, code):
         t = self.th(STR)

@@ -52,7 +52,7 @@ Fresh install: `source env.sh && uv python install 3.12 && uv sync --managed-pyt
 | | |
 |---|---|
 | Types | `int`, `bool`, `str`, `None`, `list`, `dict`, `set`, fixed-size `tuple`, `@dataclass` (frozen or not), unions such as `A \| B \| None`, type parameters `[T]` |
-| Code | `if`, `while`, `for` (also `enumerate`, `zip`, `reversed`, `.items()`), `match`, `break`/`continue`/`else`, recursion, methods, list comprehensions with one `for`, `raise`, `try`/`except`/`else`/`finally`, sorting with `key=` and `reverse=` |
+| Code | `if`, `while`, `for` (also `enumerate`, `zip`, `reversed`, `.items()`), `match`, `break`/`continue`/`else`, recursion, methods, list comprehensions with one `for`, `raise`, `try`/`except`/`else`/`finally`, `sorted`/`min`/`max` with `key=` |
 | Proofs | pre- and postconditions, loop invariants, termination, `@spec` functions, `@proof` lemmas, quantifiers, `old(...)`, `choose`, nonlinear arithmetic |
 
 **Not supported:** `float`, NumPy/pandas, inheritance, closures, generators, `async`, I/O, threads. pyverus rejects these with a message instead of guessing. Code that needs them can be wrapped in a `@trusted` function, whose contract is believed without proof.

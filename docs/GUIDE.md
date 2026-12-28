@@ -193,7 +193,16 @@ After sorting, pyverus knows that the list has the same items, that the keys are
 - Write the key as a `lambda`, or use a built-in such as `len` or `abs`. It cannot call your own `@verify` functions.
 - The key must work for every item. `key=lambda n: score[n]` needs every `n` to be in `score`, or a `try` or `raises` for the `KeyError`.
 - `sorted(xs)` is refused if the items are mutable, because the new list would share them. Use `xs.sort()` instead.
-- Sets and dicts cannot be sorted directly, because pyverus does not model their order.
+
+**`min` and `max`** take `key=` and `default=` too. `max(d, key=lambda k: d[k])` is the key with the largest value, and `min(range(len(xs)), key=lambda i: xs[i])` is the position of the smallest item. Without `default=`, show that the collection is not empty.
+
+**Dicts and sets** can be sorted as well: `sorted(d.items(), key=lambda kv: kv[1])`. There is one catch. Two equal dicts can list their items in different orders, so when two items have equal keys, nobody can say which comes first. pyverus then knows only that the items are the right ones and that the keys are in order. A contract that says `r == sorted(d.items(), key=lambda kv: kv[1])` is refused. Either describe the result:
+
+```python
+ensures(lambda r: all(r[i][1] <= r[j][1] for j in range(len(r)) for i in range(j)))
+```
+
+or break ties with the dict key, which is unique: `key=lambda kv: (kv[1], kv[0])`.
 
 See [examples/07_sorting.py](../examples/07_sorting.py).
 

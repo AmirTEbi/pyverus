@@ -1159,7 +1159,7 @@ class Verifier:
                 return self.dsl_call(f.name, n, want)
             g = getattr(self, "py_" + f.name[3:], None)
             if g:
-                if n.keywords and f.name != "py:sorted" or any(isinstance(a, ast.Starred) for a in n.args):
+                if n.keywords and f.name not in ("py:sorted", "py:min", "py:max") or any(isinstance(a, ast.Starred) for a in n.args):
                     self.err(n, f"keyword and * arguments are not supported for {name}()")
                 return g(n, want)
         if isinstance(f, Opaque):
@@ -1553,16 +1553,51 @@ class Verifier:
         return V(z3.If(x >= 0, x, -x), INT)
 
     def _minmax(self, n, which):
+        kws = {k.arg: k.value for k in n.keywords}
+        if set(kws) - {"key", "default"} or not n.args:
+            self.err(n, f"{which}() takes values or one collection, and the keyword arguments key= and default=")
+        order = None
         if len(n.args) == 1:
-            v = self.ev_as(n.args[0], ListT(INT))
-            ln = self.w.th(v.ty).len(v.term)
+            v, order = self.as_list(n.args[0], None, which)
+        else:
+            if "default" in kws:
+                self.err(kws["default"], f"{which}() accepts default= only together with a single collection")
+            vs = [self.ev(a) for a in n.args]
+            if "key" not in kws and not any(x.ty == STR or isinstance(x.ty, TupleT) for x in vs):
+                r = self.coerce(vs[0], INT, n.args[0]).term
+                for x, a in zip(vs[1:], n.args[1:]):
+                    x = self.coerce(x, INT, a).term
+                    r = z3.If(x < r, x, r) if which == "min" else z3.If(x > r, x, r)
+                return V(r, INT)
+            ty = vs[0].ty
+            for x, a in zip(vs[1:], n.args[1:]):
+                ty = self.join_types(ty, x.ty, a)
+            if has_unknown(ty) or not self.ghost and self.mutable(ty):
+                self.err(n, f"{which}() would return a second reference to one of its mutable arguments; use an if statement")
+            t = self.w.th(ListT(ty))
+            xs = t.empty
+            for x, a in zip(vs, n.args):
+                xs = t.push(xs, self.coerce(x, ty, a).term)
+            v = V(xs, t.ty)
+        if not self.ghost and v.place and self.mutable(v.ty.elem):
+            self.err(n, f"{which}() would return a second reference to a mutable {v.ty.elem}; find its position instead, with key= over range(len(...))")
+        t = self.w.th(v.ty)
+        ln = t.len(v.term)
+        d = self.ev(kws["default"], v.ty.elem) if "default" in kws else None
+        if d is None:
             self.fails("ValueError", ln == 0, ln > 0, f"{which}() of a list that may be empty", n)
-            return V(self.w.minmax(which)(v.term), INT)
-        r = self.ev_as(n.args[0], INT).term
-        for a in n.args[1:]:
-            x = self.ev_as(a, INT).term
-            r = z3.If(x < r, x, r) if which == "min" else z3.If(x > r, x, r)
-        return V(r, INT)
+        x, key = self.sort_key(v, n, kws.get("key"))
+        if v.ty == ListT(INT) and key.term.eq(x):
+            r = self.w.minmax(which)(v.term)
+        else:  # the first item of a stable sort: with equal keys, min and max both return the first
+            r = t.idx(self.sort_term(v, n, x, key, z3.BoolVal(which == "max"), order), num(0))
+        r = V(r, v.ty.elem)
+        if d is None:
+            return r
+        ty = self.join_types(r.ty, d.ty, n)
+        if has_unknown(ty) or not self.ghost and self.mutable(ty):
+            self.err(kws["default"], "default= must have an immutable type here")
+        return V(z3.If(ln > 0, self.coerce(r, ty, n).term, self.coerce(d, ty, kws["default"]).term), ty)
 
     def py_min(self, n, want):
         return self._minmax(n, "min")
@@ -1575,18 +1610,48 @@ class Verifier:
         return V(self.spec_app(prelude().scope["seq_sum"], [v.term], {}, frozenset()), INT)
 
     def py_sorted(self, n, want):
-        v = self.ev(self.one(n), want)
-        if isinstance(v.ty, ListT) and has_unknown(v.ty):
-            v = self.coerce(v, self._want(want, ListT) or ListT(INT), n)
-        if not isinstance(v.ty, ListT):
-            self.err(n, f"sorted() of {v.ty} is not supported, only of lists" + (" (sets and dicts have no fixed order, so equal keys could end up in any order)" if isinstance(v.ty, (SetT, DictT)) else ""))
+        v, order = self.as_list(self.one(n), want, "sorted")
         if not self.ghost and v.place and self.mutable(v.ty.elem):
             self.err(n, f"sorted() would create a second list that shares the mutable elements of this {v.ty}; use .sort(), or sort a deepcopy")
-        return V(self.sort_term(v, n), v.ty)
+        return V(self.sorted_list(v, n, order), v.ty)
 
-    def sort_term(self, v, n):
+    def as_list(self, node, want, what):
+        """The argument of sorted/min/max as a list -> (V, order). For sets and dicts, whose order
+        is not known, `order` maps a number to the list in that order, and V is the list for 0."""
+        w = self.w
+        if isinstance(node, ast.GeneratorExp):
+            return self.ev_ListComp(ast.copy_location(ast.ListComp(node.elt, node.generators), node), want), None
+        if self.is_builtin_call(node, "py:range", "py:reversed", "py:enumerate", "py:zip"):
+            return self.py_list(ast.copy_location(ast.Call(node.func, [node], []), node), want), None
+        view = None
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("items", "keys", "values") and not node.args and not node.keywords:
+            v = self.unwrap(self.ev(node.func.value), node, (DictT,))
+            if isinstance(v.ty, DictT):
+                view = node.func.attr
+            else:
+                v = self.ev(node, want)
+        else:
+            v = self.ev(node, want)
+        v = self.unwrap(v, node, (ListT, SetT, DictT))
+        if isinstance(v.ty, ListT):
+            return (self.coerce(v, self._want(want, ListT) or ListT(INT), node) if has_unknown(v.ty) else v), None
+        if v.term is None or not isinstance(v.ty, (SetT, DictT)):
+            self.err(node, f"{what}() of {v.ty} is not supported")
+        if view in ("items", "values"):
+            if not self.ghost and self.mutable(v.ty.val):
+                self.err(node, f"this would create second references to the mutable values of {v.ty}; go over the keys instead")
+            ty = ListT(TupleT((v.ty.key, v.ty.val)) if view == "items" else v.ty.val)
+            order = lambda o: w.dict_list(v.ty, v.term, self.keys_of(v), o, view)
+        else:
+            keys = self.keys_of(v) if isinstance(v.ty, DictT) else v.term
+            ty = ListT(v.ty.key if isinstance(v.ty, DictT) else v.ty.elem)
+            order = lambda o: w.set_list(ty.elem, keys, o)
+        order.items = view == "items"
+        return V(order(num(0)), ty), order
+
+    def sorted_list(self, v, n, order=None):
         """The sorted version of the list v; n is the call to sorted() or .sort()."""
-        w, kws = self.w, {k.arg: k.value for k in n.keywords}
+        kws = {k.arg: k.value for k in n.keywords}
         if set(kws) - {"key", "reverse"}:
             self.err(n, "sorting takes only the keyword arguments key= and reverse=")
         rev = V(FALSE, BOOL)
@@ -1594,8 +1659,29 @@ class Verifier:
             rev = self.ev(kws["reverse"])
             if rev.ty != BOOL:
                 self.err(kws["reverse"], f"reverse= must be a bool, found {rev.ty}")
+        x, key = self.sort_key(v, n, kws.get("key"))
+        return self.sort_term(v, n, x, key, rev.term, order)
+
+    def sort_term(self, v, n, x, key, rev, order):
+        xs = v.term
+        if order:
+            # Can two different items have the same key? If not, the order we start from is irrelevant.
+            def decides(ty, k):
+                if k.eq(x) or order.items and k.eq(self.w.field(v.ty.elem, x, 0)):
+                    return True
+                return isinstance(ty, TupleT) and any(decides(t, self.w.field(ty, k, i)) for i, t in enumerate(ty.elems))
+
+            if not decides(key.ty, key.term):
+                if self.ghost:
+                    self.err(n, "items with equal keys can come in any order here, because sets and dicts have none; add something unique to the key, e.g. key=lambda kv: (kv[1], kv[0]), or describe the result with all(...)")
+                xs = order(self.fresh("order", INT, n))
+        return self.w.sorted_by(v.ty.elem, xs, x, key.ty, key.term, rev)
+
+    def sort_key(self, v, n, knode):
+        """-> (constant standing for an item, its key as a V). Checks that the key works for every item."""
+        w = self.w
         x = z3.Const(w.name("elem"), w.sort(v.ty.elem))
-        key, knode = V(x, v.ty.elem), kws.get("key")
+        key = V(x, v.ty.elem)
         if knode is not None and not (isinstance(knode, ast.Constant) and knode.value is None):
             if isinstance(knode, ast.Name):  # key=f means key=lambda x: f(x)
                 p = "<item>"
@@ -1607,7 +1693,7 @@ class Verifier:
             else:
                 lam = knode
             if not isinstance(lam, ast.Lambda):
-                self.err(knode, "write the key as a lambda, e.g. key=lambda x: x.name")
+                self.err(knode, "write the key as a lambda, e.g. key=lambda x: x.name" + (", or key=lambda k: d[k] instead of key=d.get" if isinstance(knode, ast.Attribute) and knode.attr == "get" else ""))
             ps = self.params_of_lambda(lam)
             if len(ps) != 1:
                 self.err(lam, "a sort key takes exactly one parameter")
@@ -1616,8 +1702,13 @@ class Verifier:
                 key = self.ev(lam.body)
         if key.term is None or not w.orderable(key.ty):
             self.err(knode or n, f"values of type {key.ty} cannot be used for sorting; use int, bool, str or a tuple of these" + ("" if knode else ", for example with key="))
-
-        return w.sorted_by(v.ty.elem, v.term, x, key.ty, key.term, rev.term)
+        if n.args and self.is_builtin_call(n.args[0], "py:range") and len(n.args[0].args) < 3:
+            # Every number in the range is an item: triggered by the key, e.g. by xs[i] in key=lambda i: xs[i]
+            t, pats = w.th(v.ty), pick_triggers([x], key.term)
+            lo = t.idx(v.term, num(0))
+            if pats:
+                self.assume(z3.ForAll([x], z3.Implies(z3.And(lo <= x, x < lo + t.len(v.term)), t.idx(v.term, x - lo) == x), patterns=pats))
+        return x, key
 
     def key_reads(self, key, place):
         """A sort key must not look at the list being sorted: Python shows it as empty meanwhile.
@@ -1850,7 +1941,7 @@ class Verifier:
         for k in n.keywords:
             if v.place and k.arg == "key":
                 self.key_reads(k.value, v.place)
-        return self._put(v, self.sort_term(v, n), n)
+        return self._put(v, self.sorted_list(v, n), n)
 
     def m_list_copy(self, v, t, n):
         self._copyable(v, n)

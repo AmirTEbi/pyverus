@@ -35,7 +35,7 @@ class Gen:
             lambda: f"xs[{r.choice(['1', '-2', 'a', 'b'])}]", lambda: f"xs.count({e()})", lambda: "sum(xs)", lambda: "len(st)", lambda: "len(d)",
             lambda: f"d[{e()}]", lambda: f"d.get({e()}, {e()})", lambda: f"({e()} >> 1)", lambda: f"({e()} << 2)", lambda: f"(~{e()})",
             lambda: f"int({self.bool_(d - 1)})", lambda: "ord(s[0])", lambda: "len(s)", lambda: f"({r.choice('ab')} ** 2)",
-            lambda: "max(xs)", lambda: "min(xs)", lambda: "xs.index(a)", self.lit, lambda: "a", lambda: "b",
+            lambda: "max(xs)", lambda: "min(xs)", self.pick, self.pick, lambda: "xs.index(a)", self.lit, lambda: "a", lambda: "b",
         ])()  # fmt: skip
 
     def bool_(self, d=1):
@@ -53,7 +53,7 @@ class Gen:
         r, e = self.r, lambda: self.int_(1)
         return r.choice([
             lambda: f"xs + [{e()}]", lambda: f"[{e()}, {e()}]", lambda: "xs[1:]", lambda: "xs[:-1]", lambda: "xs[-2:]", lambda: "xs[1:9]", lambda: "xs[:abs(a)]", lambda: "xs[abs(b):]", lambda: f"[x for x in xs if x > {self.lit()}]", lambda: f"[x * 2 for x in xs if x != a]", lambda: "[i for i in range(4) if i % 2 == 0]", lambda: "xs[:2] + xs[2:]", lambda: "xs.copy()",
-            lambda: f"[x + {self.lit()} for x in xs]", lambda: f"[{e()}] * 3", lambda: "sorted(xs)", self.sorted_, self.sorted_, lambda: f"[k[1] for k in {self.sorted_pairs()}]", lambda: "[i * i for i in range(3)]",
+            lambda: f"[x + {self.lit()} for x in xs]", lambda: f"[{e()}] * 3", lambda: "sorted(xs)", self.dict_sorted, self.dict_sorted, self.sorted_, self.sorted_, lambda: f"[k[1] for k in {self.sorted_pairs()}]", lambda: "[i * i for i in range(3)]",
             lambda: "[i for i in range(1, 4)]", lambda: "list(range(5, 0, -2))",
         ])()  # fmt: skip
 
@@ -62,6 +62,21 @@ class Gen:
         key = r.choice(["-x", "x % 2", "abs(x)", "x * a", "(x % 2, -x)", "(x == b, x)", "x > a", "a // x", "d[x]", "xs2[x]", "str2[:x % 3]", "0", self.lit()])
         key = key.replace("xs2", "[5, 1, 5]").replace("str2", "'ba'")
         return r.choice([f"key=lambda x: {key}", f"key=lambda x: {key}", f"key=lambda x: {key}, reverse=True", "key=abs", "reverse=True", f"key=lambda x: {key}, reverse={self.bool_(0)}"])
+
+    def pick(self):
+        """min and max with a key, over lists, dicts, sets and ranges"""
+        r = self.r
+        f, key = r.choice(["min", "max"]), r.choice(["abs", "lambda x: x % 2", "lambda x: -x", "lambda x: (x % 2, x)", "lambda x: a // x", "lambda x: 0", "None"])
+        dflt = r.choice(["", "", f", default={self.lit()}"])
+        return r.choice([
+            f"{f}(xs, key={key}{dflt})", f"{f}(st, key={key}{dflt})", f"{f}(d, key={key}{dflt})", f"{f}(d.values(), key={key}{dflt})", f"{f}(d, key=lambda k: d[k]{dflt})",
+            f"{f}(range(len(xs)), key=lambda i: xs[i]{dflt})", f"{f}(a, b, key={key})", f"{f}(d.items(), key=lambda p: p[1])[0]", f"{f}(((x % 2, x) for x in xs), key=lambda p: p[0])[1]", f"{f}(st{dflt})",
+        ])
+
+    def dict_sorted(self):
+        r = self.r
+        args = r.choice(["", ", key=lambda p: p[1]", ", key=lambda p: (-p[1], p[0])", ", key=lambda p: p[0] % 2, reverse=True", ", reverse=True"])
+        return r.choice([f"[p[{r.choice('01')}] for p in sorted(d.items(){args})]", f"[p[{r.choice('01')}] for p in sorted(d.items(){args})]", f"sorted(d, {self.sort_args()})", f"sorted(st, {self.sort_args()})", "sorted(d.values())", "sorted(st)", "sorted(range(len(xs)), key=lambda i: xs[i])"])
 
     def sorted_(self):
         return f"sorted(xs, {self.sort_args()})"
