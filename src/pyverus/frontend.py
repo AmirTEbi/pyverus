@@ -10,7 +10,7 @@ from pathlib import Path
 from . import runtime
 from .typesys import *
 
-DSL = set(runtime.STUBS) | {"verify", "spec", "proof", "trusted"}
+DSL = set(runtime.STUBS) | {"verify", "spec", "proof", "trusted", "tested"}
 
 
 class Unsupported(Exception):
@@ -76,6 +76,7 @@ class FuncInfo:
     module: "Module"
     mode: str  # exec | spec | proof
     trusted: bool = False
+    tested: bool = False  # like trusted, but `pyverus test` looks for counterexamples
     partial: bool = False
     cls: "ClassInfo | None" = None
     params: list = field(default_factory=list)  # [(name, Ty)]
@@ -142,6 +143,7 @@ class Module:
         self.loading = (*loading, self.path)
         self.scope: dict = {}
         self.functions: list[FuncInfo] = []
+        self.tested: list[str] = []  # names of @tested functions
         self.errors: list[Unsupported] = []
         self.tree = ast.parse(self.source, str(self.path))
         self._collect()
@@ -240,6 +242,10 @@ class Module:
             for n, as_ in names:
                 self._bind(as_, Builtin(f"py:{n}") if n in known[mod] else Opaque(f"{mod}.{n} is not modelled"))
             return
+        if mod == "pyverus.inputs" and not s.level:
+            for _, as_ in names:
+                self._bind(as_, Opaque("it only describes inputs for `pyverus test`"))
+            return
         path = None
         if not s.level and mod.split(".")[0] == "pyverus":
             path = Path(__file__).parent.joinpath(*mod.split(".")[1:]).with_suffix(".py")
@@ -250,7 +256,7 @@ class Module:
             path = base.joinpath(*mod.split(".")).with_suffix(".py") if mod else None
         if path is None or not path.exists():
             for _, as_ in names:
-                self._bind(as_, Opaque(f"it comes from `{mod}`, which pyverus cannot see into; wrap it in a @trusted function"))
+                self._bind(as_, Opaque(f"it comes from `{mod}`, which pyverus cannot see into; wrap it in a @tested or @trusted function"))
             return
         path = path.resolve()
         if path in self.loading:
@@ -276,8 +282,12 @@ class Module:
     def _function(self, s, cls=None):
         decos = [self._deco(d) for d in s.decorator_list]
         names = [n for n, _ in decos]
-        if not any(n in ("verify", "spec", "proof", "trusted") for n in names):
-            return Opaque("it is not verified; decorate it with @verify, or with @trusted plus a contract")
+        if "tested" in names:
+            self.tested.append(f"{cls.name}.{s.name}" if cls else s.name)
+            if len(decos) != 1 or cls or s.args.vararg or s.args.kwarg or s.name in DSL:
+                return Opaque("this @tested function has a form that verified code cannot call")
+        if not any(n in ("verify", "spec", "proof", "trusted", "tested") for n in names):
+            return Opaque("it is not verified; decorate it with @verify, or with @tested or @trusted plus a contract")
         if len(decos) != 1:
             raise Unsupported(s, "a verified function must have exactly one decorator")
         name, kw = decos[0]
@@ -294,8 +304,8 @@ class Module:
                 raise Unsupported(s, "only plain type parameters such as [T] are supported")
         f = FuncInfo(
             f"{cls.name}.{s.name}" if cls else s.name, s, self,
-            {"verify": "exec", "trusted": "exec"}.get(name, name),
-            trusted=name == "trusted", partial=bool(kw.get("partial")), cls=cls,
+            {"verify": "exec", "trusted": "exec", "tested": "exec"}.get(name, name),
+            trusted=name in ("trusted", "tested"), tested=name == "tested", partial=bool(kw.get("partial")), cls=cls,
         )  # fmt: skip
         self.functions.append(f)
         return f
@@ -346,7 +356,14 @@ class Module:
             for n, t in c.fields:
                 self._try(lambda: self.check_type(t, c.node))
         for f in self.functions:
-            self._try(lambda: self._signature(f))
+            if f.tested:
+                try:  # any type is fine for `pyverus test`, but verified code can only use the simple ones
+                    self._signature(f)
+                except Unsupported as e:
+                    self.scope[f.name] = Opaque(f"verified code cannot use this @tested function: {e.msg}")
+            else:
+                self._try(lambda: self._signature(f))
+        self.functions = [f for f in self.functions if not (f.tested and isinstance(self.scope.get(f.name), Opaque))]
 
     def _try(self, fn):
         try:

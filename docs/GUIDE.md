@@ -219,6 +219,56 @@ pyverus.runtime.ContractError: max_of: the caller broke `requires(len(xs) > 0)`
 
 It also checks that `@trusted` functions keep their promises. Clauses that only the verifier understands, such as `forall` and `@spec` functions, are skipped. It is off by default because it takes time.
 
-## 12. Where to start
+## 12. NumPy, pandas and other libraries
+
+pyverus cannot *prove* anything about NumPy or pandas. Most of their code is not Python, and calculations with `float` are rounded. What it can do is *test* your contract on many inputs. Write `@tested` instead of `@verify`:
+
+```python
+from typing import Annotated
+import numpy as np
+from pyverus import *
+from pyverus.inputs import array
+
+@tested
+def standardize(x: Annotated[np.ndarray, array("n", "m")]) -> Annotated[np.ndarray, array("n", "m")]:
+    requires(len(x) > 0)
+    ensures(lambda r: np.isfinite(r).all())
+    return (x - x.mean(axis=0)) / x.std(axis=0)
+```
+
+`pyverus test file.py` then shows the simplest input that breaks the promise:
+
+```
+error: standardize: this promise is broken: the result is array([[nan]], dtype=float64)
+  with this input:
+    x = array([[0.0]], dtype=float64)
+```
+
+A column in which all values are equal has a standard deviation of 0.
+
+**Describe the inputs** in the type annotation:
+
+| Annotation | Meaning |
+|---|---|
+| `Annotated[np.ndarray, array("n", "m")]` | a matrix; everything called `"n"` has the same size. Options: `dtype=`, `low=`, `high=`, `nan=True` |
+| `Annotated[pd.DataFrame, columns({"age": int, "city": str})]` | a table with these columns. Option: `missing=True` |
+| `Annotated[float, between(0, 1)]` | a number in this range |
+| `Annotated[T, s]` | anything a [Hypothesis](https://hypothesis.readthedocs.io) strategy `s` can generate |
+
+Ordinary types (`int`, `float`, `str`, `list[int]`, dataclasses and so on) need no description.
+
+**Always checked**, even without a contract: the function does not crash, returns the annotated type and shape, and does not change an argument unless `modifies(...)` says so.
+
+**Good to know**
+- Passing is not a proof. A mistake that needs an unusual input can be missed. `-n 5000` tries more inputs.
+- Inputs are small: sizes up to 5 or 6, whole numbers from -1000 to 1000, and floats up to a million. NaN and missing values appear only if you ask for them.
+- Compare floats with `np.isclose` or `np.allclose`, not with `==`.
+- `forall` cannot be run; use `all(... for i in range(...))`.
+- **The code really runs**, including everything at the top level of the file. Do not test functions that delete files, send data or cost money. Run code you do not trust, such as unread code from an LLM, in a container.
+- Only functions at the top level of a file can be tested, not methods.
+
+**Combining both.** Verified code may call a `@tested` function with simple types, such as `list[int]`, and then relies on its contract. The output says so. Put as much logic as you can in `@verify` functions, and keep the NumPy part small.
+
+## 13. Where to start
 
 Work through `examples/` in order. For practice, delete an invariant from `02_search_and_sort.py` and see what the error says, then try to write it back yourself.

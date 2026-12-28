@@ -1,4 +1,4 @@
-"""Command line: `pyverus check file.py`, `pyverus erase file.py`."""
+"""Command line: `pyverus check file.py`, `pyverus test file.py`, `pyverus erase file.py`."""
 from __future__ import annotations
 
 import argparse
@@ -47,7 +47,7 @@ def render(d: Diagnostic) -> str:
 def check_file(path, timeout=10.0, only=None, smt_dir=None):
     """Verify every decorated function in one file -> (file-level diagnostics, [Result])"""
     m = Module(path)
-    fns = [f for f in m.functions if not only or f.name == only]
+    fns = [f for f in m.functions if not f.tested and (not only or f.name == only)]
     return [unsupported(e, m) for e in all_errors(m)], [verify_function(f, timeout, smt_dir) for f in fns]
 
 
@@ -67,7 +67,7 @@ def _job(args):
 
 
 def cmd_check(a):
-    start, results, file_diags, imported = time.time(), [], [], set()
+    start, results, file_diags, imported, tested = time.time(), [], [], set(), []
     jobs = []
     for path in a.files:
         try:
@@ -77,9 +77,10 @@ def cmd_check(a):
             return 2
         file_diags += [unsupported(e, m) for e in all_errors(m)]
         bad = {id(e.node) for e in m.errors}
-        jobs += [(path, f.name, a.timeout, a.log_smt) for f in m.functions if (not a.function or f.name == a.function) and id(f.node) not in bad]
+        jobs += [(path, f.name, a.timeout, a.log_smt) for f in m.functions if not f.tested and (not a.function or f.name == a.function) and id(f.node) not in bad]
+        tested += [n for n in m.tested if not a.function or n == a.function]
         imported |= {x.path for x in m.cache.values()}
-    if a.function and not jobs:
+    if a.function and not jobs and not tested:
         print(f"{paint('error', 'red')}: no verified function called {a.function}")
         return 2
     if a.log_smt:
@@ -94,7 +95,7 @@ def cmd_check(a):
     failed = [r for r in results if not r.ok]
     code = 1 if failed or file_diags else 0
     if a.json:
-        print(json.dumps({"ok": code == 0, "file_errors": [dataclasses.asdict(d) for d in file_diags], "functions": [dataclasses.asdict(r) for r in results]}, indent=1))
+        print(json.dumps({"ok": code == 0, "file_errors": [dataclasses.asdict(d) for d in file_diags], "tested_only": tested, "functions": [dataclasses.asdict(r) for r in results]}, indent=1))
         return code
     for d in [*file_diags, *(d for r in results for d in r.diagnostics)]:
         if a.short:
@@ -109,6 +110,8 @@ def cmd_check(a):
     trusted = [r.name for r in results if r.trusted]
     if trusted:
         print(f"note: contracts believed without proof (@trusted): {', '.join(trusted)}")
+    if tested:
+        print(f"note: not proved, only tested by `pyverus test` (@tested): {', '.join(tested)}")
     for r in results:
         if r.assumes:
             print(f"note: {r.name} contains {r.assumes} assume(...) statement(s), believed without proof")
@@ -116,9 +119,49 @@ def cmd_check(a):
         print(f"note: contracts imported from {p} were used but not checked in this run")
     n = sum(r.ok and not r.trusted for r in results)
     errs = len(failed) + len(file_diags)
-    if not results and not file_diags:
+    if not results and not file_diags and not tested:
         print("note: no functions decorated with @verify, @spec or @proof were found")
     print(paint(f"verification results: {n} verified, {errs} errors", "green" if code == 0 else "red") + f" ({time.time() - start:.1f}s)")
+    return code
+
+
+def cmd_test(a):
+    from . import testing
+
+    start, outs = time.time(), []
+    for path in a.files:
+        try:
+            fns = testing.load(path)
+        except Exception as e:
+            print(f"{paint('error', 'red')}: cannot run {path}: {type(e).__name__}: {e}")
+            return 2
+        outs += [testing.run_tests(f, a.inputs, a.limit) for f in fns if not a.function or f.__name__ == a.function]
+    code = 1 if any(not o.ok for o in outs) or not outs else 0
+    if a.json:
+        print(json.dumps({"ok": code == 0, "functions": [dataclasses.asdict(o) for o in outs]}, indent=1))
+        return code
+    for o in outs:
+        if o.ok:
+            continue
+        if a.short:
+            print(f"{o.path}:{o.line}:{o.col + 1}: error: {o.name}: {o.msg}" + (f" [input: {', '.join(f'{n} = {v}' for n, v in o.values)}]" if o.values else ""))
+            continue
+        print(f"{paint('error', 'red')}: {paint(f'{o.name}: {o.msg}', 'bold')}")
+        print(frame(o.path, o.line, o.col, o.end_col, o.source))
+        if o.values:
+            print("  with this input:")
+            print("\n".join(f"    {n} = {v}" for n, v in o.values))
+        print()
+    if a.verbose:
+        for o in outs:
+            print(f"  {'passed' if o.ok else 'FAILED':8}{o.name:32}{o.inputs:5} inputs {o.seconds:7.2f}s")
+    for o in outs:
+        for note in o.notes:
+            print(f"note: {o.name}: {note}")
+    if not outs:
+        print("note: no functions decorated with @tested were found")
+    good = sum(o.ok for o in outs)
+    print(paint(f"test results: {good} passed (tested, not proved), {len(outs) - good} failed", "green" if code == 0 else "red") + f" ({time.time() - start:.1f}s)")
     return code
 
 
@@ -152,16 +195,31 @@ def cmd_erase(a):
     def clean(body):
         out = []
         for s in body:
-            if s in ghosts or isinstance(s, ast.ImportFrom) and s.module == "pyverus":
+            if s in ghosts or isinstance(s, ast.ImportFrom) and s.module in ("pyverus", "pyverus.inputs"):
                 continue
-            if isinstance(s, ast.ClassDef):
+            if isinstance(s, ast.FunctionDef) and any(m._deco(d)[0] == "tested" for d in s.decorator_list):
+                Eraser(kind, keep_asserts=True).function(s)
+                s.decorator_list = [d for d in s.decorator_list if m._deco(d)[0] != "tested"]
+            elif isinstance(s, ast.ClassDef):
                 s.body = clean(s.body) or [ast.Pass()]
             elif isinstance(s, ast.FunctionDef) and any(f.node is s for f in m.functions):
                 er.function(s).decorator_list = []
             out.append(s)
         return out
 
+    notes = {a.asname or a.name for s in m.tree.body if isinstance(s, ast.ImportFrom) and s.module == "pyverus.inputs" for a in s.names}
+
+    class Plain(ast.NodeTransformer):  # Annotated[T, array(...)] -> T
+        def visit_Subscript(self, n):
+            self.generic_visit(n)
+            if isinstance(n.value, ast.Name) and n.value.id == "Annotated" and isinstance(n.slice, ast.Tuple):
+                keep = [e for e in n.slice.elts if not (isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and (e.func.id in notes or "*" in notes and e.func.id in ("array", "columns", "between")))]
+                return keep[0] if len(keep) == 1 else ast.copy_location(ast.Subscript(n.value, ast.Tuple(keep, ast.Load()), n.ctx), n)
+            return n
+
     m.tree.body = clean(m.tree.body)
+    if notes:
+        m.tree = Plain().visit(m.tree)
     text = ast.unparse(ast.fix_missing_locations(m.tree)) + "\n"
     if a.output:
         Path(a.output).write_text(text)
@@ -185,6 +243,15 @@ def main(argv=None):
     c.add_argument("--short", action="store_true", help="one line per problem, for editors")
     c.add_argument("-w", "--watch", action="store_true", help="verify again whenever a file is saved")
     c.set_defaults(run=lambda a: cmd_watch(a) if a.watch else cmd_check(a))
+    t = sub.add_parser("test", help="run @tested functions on generated inputs, looking for one that breaks the contract (this executes the files)")
+    t.add_argument("files", nargs="+")
+    t.add_argument("-f", "--function", help="only this function")
+    t.add_argument("-n", "--inputs", type=int, default=200, help="inputs to try for each function (default 200)")
+    t.add_argument("-l", "--limit", type=float, default=10, help="seconds that one call may take (default 10)")
+    t.add_argument("-v", "--verbose", action="store_true", help="list every function")
+    t.add_argument("--json", action="store_true", help="machine-readable output")
+    t.add_argument("--short", action="store_true", help="one line per problem, for editors")
+    t.set_defaults(run=cmd_test)
     e = sub.add_parser("erase", help="print the file as plain Python, without any annotations")
     e.add_argument("file")
     e.add_argument("-o", "--output")

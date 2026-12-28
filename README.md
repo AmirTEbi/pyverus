@@ -21,6 +21,8 @@ def max_of(xs: list[int]) -> int:
     return best
 ```
 
+**For NumPy, pandas and other libraries**, where proofs are out of reach, the same contracts can be tested on many generated inputs with `@tested` and `pyverus test`. See [Two levels](#two-levels).
+
 A verified file is still ordinary Python. The annotations are removed when it is imported, so they cost nothing at run time.
 
 ## Use
@@ -41,10 +43,19 @@ Fresh install: `source env.sh && uv python install 3.12 && uv sync --managed-pyt
 
 **Calling verified code from ordinary code:** run with `PYVERUS_CHECK=1` to check the arguments at run time, for example `PYVERUS_CHECK=1 python my_script.py`.
 
+## Two levels
+
+| | `@verify`, `pyverus check` | `@tested`, `pyverus test` |
+|---|---|---|
+| Works for | the subset of Python listed below | any Python function, including NumPy and pandas |
+| What it does | proves the contract | runs the function on 200 generated inputs |
+| A pass means | true for **every** input | no mistake found in the inputs that were tried |
+| Runs your code | no | **yes**: do not use it on code that deletes files or sends data |
+
 ## Read next
 
 - [docs/GUIDE.md](docs/GUIDE.md): a tutorial that assumes no background in verification.
-- [examples/](examples): seven verified files, from easy to hard.
+- [examples/](examples): eight files, from easy to hard.
 - [docs/DESIGN.md](docs/DESIGN.md): how it works, how it compares to Verus, and what you have to trust.
 
 ## What is supported
@@ -55,7 +66,7 @@ Fresh install: `source env.sh && uv python install 3.12 && uv sync --managed-pyt
 | Code | `if`, `while`, `for` (also `enumerate`, `zip`, `reversed`, `.items()`), `match`, `break`/`continue`/`else`, recursion, methods, list comprehensions with one `for`, `raise`, `try`/`except`/`else`/`finally`, `sorted`/`min`/`max` with `key=` |
 | Proofs | pre- and postconditions, loop invariants, termination, `@spec` functions, `@proof` lemmas, quantifiers, `old(...)`, `choose`, nonlinear arithmetic |
 
-**Not supported:** `float`, NumPy/pandas, inheritance, closures, generators, `async`, I/O, threads. pyverus rejects these with a message instead of guessing. Code that needs them can be wrapped in a `@trusted` function, whose contract is believed without proof.
+**Not supported by `@verify`:** `float`, NumPy/pandas, inheritance, closures, generators, `async`, I/O, threads. pyverus rejects these with a message instead of guessing. Code that needs them can be put in a `@tested` function, whose contract is tested, or in a `@trusted` one, whose contract is simply believed.
 
 ## Development
 

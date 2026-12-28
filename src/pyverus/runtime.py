@@ -6,6 +6,7 @@ program executes as if the annotations were not there.
 from __future__ import annotations
 
 import ast
+import contextlib
 import functools
 import linecache
 import os
@@ -38,8 +39,8 @@ class Eraser(ast.NodeTransformer):
     """Removes ghost code. `kind(name)` says what a global name is:
     a ghost construct's name, "proof" for proof functions, or None."""
 
-    def __init__(self, kind):
-        self.kind = kind
+    def __init__(self, kind, keep_asserts=False):
+        self.kind, self.keep_asserts = kind, keep_asserts
 
     def _call_kind(self, node):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
@@ -56,7 +57,7 @@ class Eraser(ast.NodeTransformer):
 
     def stmt(self, s):
         if isinstance(s, ast.Assert):
-            return None
+            return s if self.keep_asserts else None
         if isinstance(s, ast.Expr) and self._call_kind(s.value) in GHOST_STATEMENTS | GHOST_VALUES | {"proof"}:
             return None
         if isinstance(s, (ast.Assign, ast.AnnAssign)) and self._call_kind(s.value) in GHOST_VALUES | {"proof"}:
@@ -86,9 +87,8 @@ def _parse(filename):
     return ast.parse("".join(linecache.getlines(filename)) or "")
 
 
-def _erase(fn):
-    import copy
-
+def _find(fn):
+    """The definition of fn in its source file."""
     code = fn.__code__
     node = next(
         (
@@ -102,6 +102,13 @@ def _erase(fn):
     )
     if node is None:
         raise RuntimeError(f"pyverus: cannot find the source of {fn.__qualname__}, so its ghost code cannot be erased")
+    return node
+
+
+def _erase(fn, keep_asserts=False):
+    import copy
+
+    node, code = _find(fn), fn.__code__
     tree = _parse(code.co_filename)
     proofs = {
         n.name
@@ -115,7 +122,7 @@ def _erase(fn):
             return "proof"
         return getattr(g.get(name), "__pyverus_ghost__", None)
 
-    node = Eraser(kind).function(copy.deepcopy(node))
+    node = Eraser(kind, keep_asserts).function(copy.deepcopy(node))
     node.decorator_list = []
     node.returns = None
     for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
@@ -142,6 +149,19 @@ def verify(fn=None, *, partial=False):
 def trusted(fn):
     """Marks an executable function whose contract is *believed*, not proved."""
     return _executable(fn, check_result=True)
+
+
+TESTED: list = []  # every @tested function, in order of definition
+
+
+def tested(fn):
+    """Marks an ordinary function, using any library, whose contract is *tested* on many
+    generated inputs by `pyverus test`. This is evidence, not a proof."""
+    new, kind = _erase(fn, keep_asserts=True)
+    TESTED.append(new)
+    if os.environ.get("PYVERUS_CHECK", "0") in ("", "0"):
+        return new
+    return _with_checks(new, fn, kind, True, "@tested")
 
 
 # ---------------------------------------------------------------- optional run-time checks
@@ -188,14 +208,13 @@ def _fits(v, t):
     return True
 
 
-def _with_checks(new, fn, kind, check_result):
+def _with_checks(new, fn, kind, check_result, label="@trusted"):
     """Check argument types and `requires` on entry and, for @trusted functions, the promised
     result. Clauses that only the verifier understands (forall, old, @spec...) are skipped."""
     import inspect
     import typing
 
-    node = next(n for n in ast.walk(_parse(fn.__code__.co_filename)) if isinstance(n, ast.FunctionDef) and n.name == fn.__name__
-                and fn.__code__.co_firstlineno in (n.lineno, *(d.lineno for d in n.decorator_list)))
+    node = _find(fn)
     g, sig = fn.__globals__, inspect.signature(fn)
     params = ", ".join(sig.parameters)
     ghost = lambda e: any(isinstance(n, ast.Name) and kind(n.id) for n in ast.walk(e)) or any(
@@ -234,19 +253,37 @@ def _with_checks(new, fn, kind, check_result):
                 raise ContractError(f"{name}: the caller broke `requires({text})`")
         r = new(*a, **k)
         if check_result:
-            if "return" in hints and not _fits(r, hints["return"]):
+            if label == "@trusted" and "return" in hints and not _fits(r, hints["return"]):
                 raise ContractError(f"{name}: @trusted function returned {r!r}, which is not a {fn.__annotations__['return']}")
             for text, test in found["ensures"]:
                 if not test(r, *vals):
-                    raise ContractError(f"{name}: @trusted function broke its promise `ensures({text})`")
+                    raise ContractError(f"{name}: {label} function broke its promise `ensures({text})`")
         return r
 
     return checked
 
 
+_specs_run: list = []  # non-empty while `pyverus test` evaluates a contract
+
+
+@contextlib.contextmanager
+def running_specs():
+    _specs_run.append(True)
+    try:
+        yield
+    finally:
+        _specs_run.pop()
+
+
 def _ghost_function(fn, mode):
+    body: list = []
+
     @functools.wraps(fn)
-    def stub(*_a, **_k):
+    def stub(*a, **k):
+        if mode == "spec" and _specs_run:
+            if not body:
+                body.append(_erase(fn)[0])
+            return body[0](*a, **k)
         raise RuntimeError(f"{fn.__qualname__} is a @{mode} function: it exists only for the verifier and cannot be called")
 
     stub.__pyverus_ghost__ = mode

@@ -2,6 +2,17 @@
 
 Versions follow [semantic versioning](https://semver.org). Before 1.0, a new minor version may change what is accepted. A fix for accepting a *wrong* program is always listed under **Soundness**.
 
+## 0.6.0 - 2026-12-29
+
+### Added
+- `@tested` and `pyverus test`: contracts for ordinary Python, including NumPy and pandas. The function is run on many generated inputs and the simplest one that breaks the contract is shown. This is evidence, not a proof, and is always reported separately from verified functions.
+- `pyverus.inputs`: `array`, `columns` and `between` describe inputs inside type annotations. Array sizes with the same name have to agree, also in the result.
+- Verified code can call `@tested` functions whose parameters and result have supported types.
+- `examples/08_numpy_pandas.py`.
+
+### Changed
+- pyverus now depends on `hypothesis`, which generates the inputs.
+
 ## 0.5.0 - 2026-12-28
 
 ### Added

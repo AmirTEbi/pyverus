@@ -21,3 +21,4 @@ jobs:
       - run: uv sync --locked
       - run: uv run pytest -q -n auto
       - run: uv run pyverus check -v -j 2 examples/*.py src/pyverus/lib.py
+      - run: uv run pyverus test -v examples/08_numpy_pandas.py

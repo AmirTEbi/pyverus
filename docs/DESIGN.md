@@ -54,12 +54,14 @@ With these rules a mutable object can be modelled as a plain value, without a mo
 
 **Sorting dicts and sets** starts from a list in an unknown order: `slist(s, o)` lists the set `s` in order number `o`, and each run of the code gets a new, unknown `o`. If the key contains the whole item or the dict key, no two items tie and the result does not depend on `o`. Only then can it be named in a contract.
 
+**Tested functions.** `testing.py` turns the contract of a `@tested` function into Python code and lets [Hypothesis](https://hypothesis.readthedocs.io) search for an input that breaks it. It shares the contract language with the verifier, but nothing it finds is used as a proof. For the verifier, `@tested` equals `@trusted`. A test in which no input satisfies `requires` counts as a failure, because nothing was tested.
+
 ## What you have to trust
 
 A result of "verified" means the contract holds, provided that:
 
 1. pyverus itself is correct, including the axioms in `smt.py`, and so is Z3.
-2. Functions marked `@trusted` meet their contracts and raise only what they declare, and every `assume` is true. Both are listed in the output.
+2. Functions marked `@trusted` or `@tested` meet their contracts and raise only what they declare, and every `assume` is true. All are listed in the output.
 3. Unverified code that calls verified functions respects their contracts: the annotated types, the `requires` clauses, and no aliasing between arguments. `PYVERUS_CHECK=1` checks the types and the `requires` clauses that can be executed, but not aliasing.
 4. Nobody replaces functions or classes at run time (monkeypatching).
 5. The program does not run out of memory or stack. Python's recursion limit is not modelled, so neither is catching `RecursionError` or `MemoryError` with a broad `except Exception`.
@@ -75,6 +77,7 @@ pyverus is a young tool and has not been reviewed by verification experts. Do no
 | `test_differential.py` | On random programs, does the verifier ever contradict CPython? |
 | `test_consistency.py` | Do the known facts ever prove `False`, which would make every proof worthless? |
 | `test_accepts.py` | Are correct programs proved? |
+| `test_testing.py` | Does `pyverus test` catch broken NumPy and pandas code, and pass correct code? |
 | `test_cli.py` | Do the command line and the erased programs behave? |
 
 `python tests/test_differential.py 0 500` runs more random programs. The axioms about the size measure (`rank`) are not covered by `test_axioms.py`; they are few and follow Verus' `height` axioms.
