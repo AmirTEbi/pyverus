@@ -2,6 +2,19 @@
 
 Versions follow [semantic versioning](https://semver.org). Before 1.0, a new minor version may change what is accepted. A fix for accepting a *wrong* program is always listed under **Soundness**.
 
+## 0.7.0 - 2026-12-29
+
+### Added
+- `pyverus audit`: finds contracts that say too little. It first tries to prove that the contract allows only one outcome. If that fails, it changes the code and shows a change that still verifies but gives a different result.
+- `pyverus check --no-cheating`: also fails on `assume`, `@trusted`, `@tested`, `partial=True`, functions without `@verify`, contradictory requirements, imports that were not checked, and unverified code that runs at import.
+- `pyverus check --contract ORIGINAL`: also fails if the contracts, `@spec` functions, types or constants differ from those in the original file. Meant for code written by an LLM.
+- `pyverus skill`: prints instructions for an LLM that has to write code pyverus can prove.
+- Errors now list what pyverus knows at that point, with line numbers.
+- A note for functions marked `@verify(partial=True)`.
+
+### Fixed
+- With `-v`, a function with an unsupported type in its signature was listed as "ok", although the run as a whole failed.
+
 ## 0.6.0 - 2026-12-29
 
 ### Added

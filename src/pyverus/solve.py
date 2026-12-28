@@ -1,6 +1,7 @@
 """Hands the proof obligations of one function to Z3 and collects the outcome."""
 from __future__ import annotations
 
+import ast
 import time
 from dataclasses import dataclass, field
 
@@ -22,6 +23,7 @@ class Diagnostic:
     source: str
     note: tuple | None = None  # (message, path, line, col, end_col, source)
     values: list = field(default_factory=list)  # possible counterexample [(name, text)]
+    known: list = field(default_factory=list)  # clauses known to hold there [(label, text, line)]
 
 
 @dataclass
@@ -35,6 +37,8 @@ class Result:
     diagnostics: list
     trusted: bool = False
     assumes: int = 0
+    partial: bool = False
+    empty: bool = False  # the requirements contradict each other
 
 
 def location(module, node):
@@ -46,6 +50,10 @@ def location(module, node):
     same = getattr(node, "end_lineno", line) == line and end
     end_col = len(text.encode()[:end].decode(errors="ignore")) if same else len(text)
     return str(module.path), line, col, max(end_col, col + 1), text
+
+
+def code(module, node):
+    return " ".join((ast.get_source_segment(module.source, node) or ast.unparse(node)).split())
 
 
 def unsupported(e: Unsupported, module) -> Diagnostic:
@@ -115,7 +123,7 @@ def _verify(fn, timeout, smt_dir) -> Result:
     start = time.time()
     ms = int(timeout * 1000)
     v = Verifier(fn)
-    res = Result(fn.name, fn.mode, str(fn.module.path), False, 0, 0.0, [], trusted=fn.trusted)
+    res = Result(fn.name, fn.mode, str(fn.module.path), False, 0, 0.0, [], trusted=fn.trusted, partial=fn.partial)
     res.assumes = count_assumes(fn)
     try:
         v.run()
@@ -138,6 +146,7 @@ def _verify(fn, timeout, smt_dir) -> Result:
         solver.set("timeout", min(ms, 2000))
         solver.add(*v.pre_facts)
         if solver.check() == z3.unsat:
+            res.empty = True
             res.diagnostics.append(
                 Diagnostic("warning", f"the requirements of {fn.name} contradict each other: it can never be called, and anything about it can be proved", *location(fn.module, fn.node))
             )
@@ -179,6 +188,7 @@ def check_one(o: Obligation, solver, v, ms, smt_file):
         d = Diagnostic("timeout" if late else "error", o.msg, *location(o.module, o.node))
         if o.clause:
             d.note = ("this is the clause", *location(*o.clause))
+        d.known = list(dict.fromkeys((label, code(module, node), node.lineno) for label, module, node in o.known or [] if not o.clause or node is not o.clause[1] or label == "invariant"))
         if not late:
             try:
                 m = solver.model()
@@ -191,7 +201,5 @@ def check_one(o: Obligation, solver, v, ms, smt_file):
 
 
 def count_assumes(fn):
-    import ast
-
     return sum(1 for n in ast.walk(fn.node) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
                and getattr(fn.module.scope.get(n.func.id), "name", "") == "assume")

@@ -28,7 +28,7 @@ def average(a: int, b: int) -> int:
 
 Even without a contract, pyverus proves that a `@verify` function never crashes with an index error, a missing key, a division by zero or an unexpected `None`, and that it always finishes.
 
-**A proof is only as good as its contract.** A sorting function that promises only "the result is sorted" can return `[]` and be verified. You also need "the result contains the same items": `permutation(result, xs)`.
+**A proof is only as good as its contract.** A sorting function that promises only "the result is sorted" can return `[]` and be verified. You also need "the result contains the same items": `permutation(result, xs)`. [Section 13](#13-is-the-contract-strong-enough) shows how to find such gaps.
 
 **Callers see only the contract**, never the body. If a caller needs a fact about the result, the contract has to state it.
 
@@ -59,6 +59,8 @@ With one element, the search can reach `lo == hi == 1` and read past the end. Th
 | The code is wrong | Fix the code |
 | The contract is wrong or too weak | Fix the contract, often a missing `requires` |
 | Both are right, but the proof needs a hint | Add an invariant, an `assert` or a lemma |
+
+Below the counterexample, pyverus lists what it knows at that point, such as `requires` clauses, invariants and conditions. If the fact you need is not in the list, that is what is missing.
 
 The counterexample helps you decide. If those values can really occur, it is a bug. If they cannot, pyverus is missing a fact that you know: write it down as an invariant.
 
@@ -269,6 +271,54 @@ Ordinary types (`int`, `float`, `str`, `list[int]`, dataclasses and so on) need 
 
 **Combining both.** Verified code may call a `@tested` function with simple types, such as `list[int]`, and then relies on its contract. The output says so. Put as much logic as you can in `@verify` functions, and keep the NumPy part small.
 
-## 13. Where to start
+## 13. Is the contract strong enough?
+
+`average` in section 2 is verified. But its contract only says that the result lies between `a` and `b`. `pyverus audit file.py` finds this:
+
+```
+weak contract: average: the contract does not say which of these results is right
+  this change also keeps the contract: the whole body is `return a`  (line 17)
+    a = 0, b = 2
+    now:    returns 0
+    before: returns 1
+```
+
+A function that simply returns `a` would be verified too. If that is not acceptable, add a clause such as `ensures(lambda m: m == (a + b) // 2)`.
+
+| Verdict | Meaning |
+|---|---|
+| `exact` | Proved: for every input, the contract allows only one outcome |
+| `no gap` | Not proved, but none of the changes that were tried got through |
+| `unclear` | A change got through, but could not be run to see whether it matters |
+| `weak` | A change got through and gives a different result |
+
+- **`weak` is a question, not an error.** Sometimes several results are fine, for example any position of a repeated item.
+- **`exact` does not mean right.** A contract can say exactly the wrong thing. Only you can judge that.
+- For a function with `raises(E, condition)`, a common finding is that raising is optional. Say in `ensures` what must be true when the function returns.
+- `audit` runs your functions and changed versions of them, including any `@trusted` functions they call. The warning in section 12 applies.
+
+## 14. Code written by an LLM
+
+An LLM can write the code and the proof. You own the contract, because it is the only part that says what you want.
+
+1. **Write the contracts** in a file, with `raise NotImplementedError` as the body of each function. Call it `original.py`.
+2. **Check that they are strong enough** once there is a first solution, with `pyverus audit solution.py`.
+3. **Give the LLM the instructions.** For Claude Code:
+   ```bash
+   mkdir -p .claude/skills/pyverus && pyverus skill > .claude/skills/pyverus/SKILL.md
+   ```
+   For another LLM, paste the output of `pyverus skill` into the prompt.
+4. **Check the result:**
+   ```bash
+   pyverus check --contract original.py solution.py
+   ```
+
+An LLM that gets stuck may be tempted to change the question instead of the answer. `--contract` refuses that. It fails if a contract, `@spec` function, type or constant differs from the original, and if the solution contains something that is believed instead of proved: `assume`, a new `@trusted` or `@tested` function, `partial=True`, a function without `@verify`, or code that runs at import. New functions and lemmas are fine.
+
+Without an original file, `pyverus check --no-cheating solution.py` does the second half. You then have to read the contracts yourself.
+
+`check` never runs the code. `test` and `audit` do, so use those only in a container if you have not read the code. Code under `if __name__ == "__main__":` is not checked by any of them.
+
+## 15. Where to start
 
 Work through `examples/` in order. For practice, delete an invariant from `02_search_and_sort.py` and see what the error says, then try to write it back yourself.

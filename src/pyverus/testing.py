@@ -10,6 +10,7 @@ import copy
 import dataclasses
 import datetime
 import enum
+import functools
 import importlib.util
 import inspect
 import io
@@ -116,7 +117,7 @@ def permutation(a, b):
 
 
 class Contract:
-    def __init__(self, fn):
+    def __init__(self, fn, parts=CONTRACT):
         self.fn, g = fn, fn.__globals__
         self.node = runtime._find(fn)
         self.sig = inspect.signature(fn)
@@ -137,7 +138,7 @@ class Contract:
 
         for c in top:
             k = kind(c.func.id) if isinstance(c.func, ast.Name) else None
-            if k not in CONTRACT:
+            if k not in parts:
                 continue
             if c.keywords:
                 raise SetupError(f"{k} takes no keyword arguments", c)
@@ -521,8 +522,7 @@ def _search(fn, n, limit, out):
 
     if not c.ensures:
         out.notes.append("it has no ensures(...), so only crashes, changed arguments and the result type were checked")
-    run = settings(max_examples=n, database=None, deadline=None, derandomize=True, report_multiple_bugs=False, print_blob=False,
-                   suppress_health_check=list(HealthCheck), phases=[Phase.generate, Phase.shrink])(given(inputs())(one)) if params else (lambda: one(({}, {})))
+    run = searching(n)(given(inputs())(one)) if params else (lambda: one(({}, {})))
     try:
         # Hypothesis prints its own report; ours is shown instead.
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -548,6 +548,11 @@ def _search(fn, n, limit, out):
     if c.requires and out.inputs < min(n, 20):
         out.notes.append(f"only {out.inputs} of the generated inputs satisfied `requires`; describe the inputs more precisely, e.g. with between(low, high)")
     return None
+
+
+def searching(n):
+    return settings(max_examples=n, database=None, deadline=None, derandomize=True, report_multiple_bugs=False, print_blob=False,
+                    suppress_health_check=list(HealthCheck), phases=[Phase.generate, Phase.shrink])
 
 
 def before_text(v):
@@ -579,3 +584,112 @@ def load(path):
     finally:
         sys.path.remove(str(path.parent))
     return [f for f in runtime.TESTED if Path(f.__code__.co_filename).resolve() == path]
+
+
+# ---------------------------------------------------------------- comparing two versions (pyverus audit)
+
+
+class Differs(Exception):
+    pass
+
+
+@functools.lru_cache(maxsize=None)
+def _loaded(path):
+    with contextlib.redirect_stdout(io.StringIO()):
+        load(path)
+    return sys.modules[Path(path).stem]
+
+
+class Comparison:
+    """Looks for an input on which a changed version of a verified function behaves differently."""
+
+    def __init__(self, f):
+        self.f, self.why = f, ""
+        try:
+            self.owner = _loaded(str(f.module.path))
+            if f.cls:
+                self.owner = getattr(self.owner, f.cls.name)
+            self.fn = getattr(self.owner, f.node.name)
+            hints = typing.get_type_hints(self.fn, include_extras=True)
+            self.params = list(inspect.signature(self.fn).parameters)
+            if f.cls:
+                hints[self.params[0]] = self.owner
+            self.requires = Contract(self.fn, {"requires"}).requires
+            self.inputs = st.fixed_dictionaries({p: strategy(hints[p], {}, f"`{p}`") for p in self.params})
+        except SetupError as e:
+            self.why = e.msg
+        except Exception as e:
+            self.why = f"{type(e).__name__}: {e}"
+
+    def compile(self, node):
+        """The changed function, without annotations, next to the original's globals."""
+        node = ast.parse(ast.unparse(node)).body[0]
+        node.decorator_list, node.returns, node.type_params = [], None, []
+        for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+            a.annotation = None
+        node.args.defaults, node.args.kw_defaults = [], [None] * len(node.args.kwonlyargs)
+        g, ns = dict(self.fn.__globals__), {}
+        exec(compile(ast.Module([node], []), "<changed>", "exec", dont_inherit=True), g, ns)
+        new = ns[node.name]
+        new.__defaults__, new.__kwdefaults__ = self.fn.__defaults__, self.fn.__kwdefaults__
+        if not self.f.cls:
+            g[node.name] = new  # for recursion
+        return new
+
+    def outcome(self, fn, args):
+        args = copy.deepcopy(args)
+        kwonly = {p.name for p in inspect.signature(self.fn).parameters.values() if p.kind is p.KEYWORD_ONLY}
+        if self.f.cls:
+            setattr(self.owner, self.f.node.name, fn)
+        try:
+            with time_limit(2), contextlib.redirect_stdout(io.StringIO()):
+                r = ("returns", fn(*(v for p, v in args.items() if p not in kwonly), **{p: args[p] for p in kwonly}))
+        except (TooSlow, RecursionError, MemoryError):
+            assume(False)
+        except Exception as e:
+            r = ("raises", type(e).__name__)
+        finally:
+            if self.f.cls:
+                setattr(self.owner, self.f.node.name, self.fn)
+        return (*r, {p: args[p] for p in self.f.modifies})
+
+    def text(self, out):
+        how, what, changed = out
+        parts = [f"raises {what}"] if how == "raises" else [] if what is None and changed else [f"returns {show(what)}"]
+        return ", ".join([*parts, *(f"{p} ends as {show(v)}" for p, v in changed.items())])
+
+    def difference(self, changed, n=200):
+        """(input, outcome before, outcome now), or False if none was found, or None if it cannot run."""
+        if self.why:
+            return None
+        from .audit import erased
+
+        last, ran = [], []
+
+        def one(args):
+            args = {p: args[p] for p in self.params}  # Hypothesis may reorder them
+            for test, e in self.requires:
+                if not holds(test, e, "requires", None, *args.values(), *args.values()):
+                    assume(False)
+            a, b = self.outcome(self.fn, args), self.outcome(new, args)
+            ran.append(1)
+            if a != b:
+                last[:] = [[(p, show(v)) for p, v in args.items()], self.text(a), self.text(b)]
+                raise Differs
+
+        try:
+            new = self.compile(erased(self.f, changed))
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                searching(n)(given(self.inputs)(one))() if self.params else one({})
+        except Differs:
+            return tuple(last)
+        except errors.Unsatisfiable:
+            pass
+        except (Broken, errors.Flaky) as e:
+            why = getattr(e, "msg", "") or "the same input gives different outcomes"
+            self.why = "its `requires` uses forall or exists, which cannot be run" if "specification-only" in why else why
+            return None
+        if not ran:
+            self.why = "none of the generated inputs satisfied `requires`"
+            return None
+        return False

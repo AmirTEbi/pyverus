@@ -67,6 +67,7 @@ class Obligation:
     clause: tuple | None = None  # (module, node) of the contract clause being checked
     watch: list = None  # [(name, V)] to display in counterexamples
     nonlinear: bool = False
+    known: list = None  # [(label, module, node)]: clauses that hold at this point, for error messages
 
 
 @dataclass
@@ -134,6 +135,7 @@ class Verifier:
         self.spec_decls: dict = {}
         self.suppress = fn.scc if fn.mode == "spec" else frozenset()
         self.pre_facts = None
+        self.origin: dict = {}  # id of a fact -> (fact, label, module, node, values of its variables)
         self.hints: list = []  # (module, node, text), shown only if verification fails
 
     # ------------------------------------------------------------ plumbing
@@ -191,8 +193,25 @@ class Verifier:
             seen = {n for n, _ in watch}
             watch += [(n, b.v) for n, b in self.entry.items() if n not in seen]
             f = [*self.st.facts, *self.path] if facts is None else facts
-            self.obs.append(Obligation(f, goal, msg, self.module, node, clause, watch, nonlinear))
+            self.obs.append(Obligation(f, goal, msg, self.module, node, clause, watch, nonlinear, self.known(f, dict(watch))))
         self.assume(goal)
+
+    def note(self, label, node, reads=None, skip=(), module=None):
+        """Remember where the newest fact came from. `reads`: the code whose variables it is about."""
+        if self.st.facts and not self.dry:
+            f = self.st.facts[-1]
+            names = {n.id for n in ast.walk(reads or node) if isinstance(n, ast.Name)} - set(skip)
+            vals = {n: self.st.env[n].v.term for n in names if n in self.st.env and self.st.env[n].v.term is not None}
+            self.origin[f.get_id()] = (f, label, module or self.module, node, vals)
+
+    def known(self, facts, now):
+        """The remembered facts that are still about the current values of the variables."""
+        out = []
+        for f in facts:
+            o = self.origin.get(f.get_id())
+            if o and all(n in now and now[n].term.eq(t) for n, t in o[4].items()):
+                out.append(o[1:4])
+        return out
 
     def need(self, goal, msg, node):
         """An obligation that only real execution has to meet."""
@@ -1269,7 +1288,7 @@ class Verifier:
                 self.unify(x, y, m, node)
 
     def user_call(self, f: FuncInfo, recv: V | None, n, want):
-        if any(e.node is f.node for e in f.module.errors):
+        if f.broken or any(e.node is f.node for e in f.module.errors):
             self.err(n, f"`{f.name}` has an error in its definition")
         if f.mode != "exec" and not self.ghost:
             self.err(n, f"`{f.name}` is a @{f.mode} function; it cannot be used in code that runs")
@@ -1354,6 +1373,7 @@ class Verifier:
             with self.scope(f.module, post, env, tmap, own, True):
                 fact = self.clause(c, r)
             self.assume(fact)
+            self.note(f"{f.name}, called on line {n.lineno}, ensures", c, n, module=f.module)
         for p in f.modifies:
             if args[p].place:
                 self.mutate(args[p].place, post[p].v.term, n)
@@ -2226,6 +2246,7 @@ class Verifier:
         with self.in_ghost():
             for c in split_clauses(node):
                 self.oblige(self.cond(c), msg, at or c, (self.module, c) if at is not None else None)
+                self.note("assert", c)
 
     def st_Assert(self, s):
         self.claim(s.test, "assertion may not hold")
@@ -2238,6 +2259,7 @@ class Verifier:
         if k == "assume":
             with self.in_ghost():
                 self.assume(self.cond(self.one(n)))
+                self.note("assume", n.args[0])
             return
         if k == "assert_nonlinear":
             if not n.args:
@@ -2406,8 +2428,10 @@ class Verifier:
         c = self.cond(s.test)
         base = self.st
         self.st = base.fork(c)
+        self.note("if", s.test)
         self.block(s.body)
         a, self.st = self.st, base.fork(z3.Not(c))
+        self.note("not", s.test)
         self.block(s.orelse)
         self.st = self.join(base.facts, [a, self.st])
 
@@ -2516,6 +2540,7 @@ class Verifier:
             for c in invs:
                 with self.in_ghost():
                     self.assume(self.inv(c, s, it, hh, targets))
+                    self.note("invariant", c, skip=targets)
             return hh
 
         def iteration(hh):
@@ -2526,8 +2551,12 @@ class Verifier:
             try:
                 if it is None:
                     c = self.cond(s.test)
-                    exit_ = self.st.fork(z3.Not(c))
+                    here = self.st
+                    exit_ = self.st = here.fork(z3.Not(c))
+                    self.note("loop ended, so not", s.test)
+                    self.st = here
                     self.st.facts.append(c)
+                    self.note("while", s.test)
                     m0 = self.measures(dec) if dec else None
                     nxt = None
                 elif seq:
@@ -2638,25 +2667,14 @@ class Verifier:
 
     # ------------------------------------------------------------ entry point
     def run(self):
+        self.enter()
         f = self.fn
-        self.locals = {n.id for s in f.body for n in ast.walk(s) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
-        self.locals |= {n.name for s in f.body for n in ast.walk(s) if isinstance(n, (ast.MatchAs, ast.ExceptHandler)) and n.name}
-        for p, t in f.params:
-            self.var_types[p] = t
-            v = V(self.w.fresh(p, t), t)
-            mod = p in f.modifies
-            self.st.env[p] = Bind(v, ghost=f.mode != "exec", borrow="<caller>" if self.mutable(t) and not mod and f.mode == "exec" else None, fixed=mod)
-        self.entry = {n: replace(b, ghost=True) for n, b in self.st.env.items()}
         if f.mode == "spec":
             if f.recursive and f.decreases:
                 self.measure = self.measures(f.decreases)
             with self.setting(binders=1):
                 self.spec_body(f, f.ret)
             return
-        with self.setting(contract=True, entry={}, ghost=True):
-            for c in f.requires:
-                self.assume(self.cond(c))
-        self.pre_facts = list(self.st.facts)
         if f.trusted:
             # The body is not looked at, but the contract must still make sense.
             with self.setting(dry=1):
@@ -2673,6 +2691,42 @@ class Verifier:
                 self.do_return(self._none(), end)
             else:
                 self.oblige(FALSE, "the function may end here without returning a value", end)
+
+    def compare_outcomes(self):
+        """Instead of the body: do any two outcomes that keep the contract have to be equal?
+        If this is proved, the contract says exactly what the function computes."""
+        self.enter()
+        f, outs = self.fn, []
+        for _ in range(2):
+            env = {n: Bind(V(self.w.fresh(n, t), t) if n in f.modifies else self.entry[n].v, ghost=True) for n, t in f.params}
+            r = self._none() if f.ret == NONE else V(self.w.fresh("result", f.ret), f.ret)
+            for c in f.ensures:
+                with self.scope(f.module, env, self.entry, self.tmap, self.own, True):
+                    fact = self.clause(c, r)
+                self.assume(fact)
+            outs.append([r, *(env[n].v for n in f.modifies)])
+        with self.setting(ghost=True):
+            for a, b in zip(*outs):
+                self.oblige(self.compare(ast.Eq(), a, b, f.node), "two different outcomes may both keep the contract", f.node)
+
+    def enter(self):
+        """The state at the start of the function."""
+        f = self.fn
+        self.locals = {n.id for s in f.body for n in ast.walk(s) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+        self.locals |= {n.name for s in f.body for n in ast.walk(s) if isinstance(n, (ast.MatchAs, ast.ExceptHandler)) and n.name}
+        for p, t in f.params:
+            self.var_types[p] = t
+            v = V(self.w.fresh(p, t), t)
+            mod = p in f.modifies
+            self.st.env[p] = Bind(v, ghost=f.mode != "exec", borrow="<caller>" if self.mutable(t) and not mod and f.mode == "exec" else None, fixed=mod)
+        self.entry = {n: replace(b, ghost=True) for n, b in self.st.env.items()}
+        if f.mode == "spec":
+            return
+        with self.setting(contract=True, entry={}, ghost=True):
+            for c in f.requires:
+                self.assume(self.cond(c))
+                self.note("requires", c)
+        self.pre_facts = list(self.st.facts)
 
 
 def has_calls(node):

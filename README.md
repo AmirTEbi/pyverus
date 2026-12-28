@@ -52,6 +52,16 @@ Fresh install: `source env.sh && uv python install 3.12 && uv sync --managed-pyt
 | A pass means | true for **every** input | no mistake found in the inputs that were tried |
 | Runs your code | no | **yes**: do not use it on code that deletes files or sends data |
 
+## Code from an LLM
+
+```bash
+pyverus check --contract original.py solution.py  # fails if a contract was changed or a proof was faked
+pyverus audit solution.py                         # finds contracts that say too little (runs the code)
+pyverus skill                                     # instructions to give to the LLM
+```
+
+You write the contracts, the LLM writes the code and the proof. See [section 14 of the guide](docs/GUIDE.md#14-code-written-by-an-llm).
+
 ## Read next
 
 - [docs/GUIDE.md](docs/GUIDE.md): a tutorial that assumes no background in verification.

@@ -74,6 +74,8 @@ def check_sorted(xs: list[int]) -> bool:
 
 @verify
 def gcd(a: int, b: int) -> int:
+    """This contract is weak on purpose: it shows how to prove that recursion ends, not that the
+    result is the greatest common divisor. `pyverus audit` points this out."""
     requires(a > 0 and b >= 0)
     ensures(lambda g: 0 < g <= a)
     decreases(b)
@@ -86,7 +88,7 @@ def gcd(a: int, b: int) -> int:
 
 @verify
 def percentage(part: int, whole: int) -> int:
-    """raises(...) says exactly when an exception is possible; callers must rule it out."""
+    """raises(...) says when an exception is possible; callers must rule it out."""
     raises(ValueError, whole <= 0)
     ensures(lambda r: r == 100 * part // whole)
     if whole <= 0:

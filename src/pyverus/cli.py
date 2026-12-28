@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import __version__
+from . import __version__, strict
 from .frontend import Builtin, FuncInfo, Module
 from .runtime import Eraser
 from .solve import Diagnostic, Result, unsupported, verify_function
@@ -41,13 +41,16 @@ def render(d: Diagnostic) -> str:
     if d.values:
         out.append("  possible counterexample (Z3's best guess, may be spurious):")
         out += [f"    {n} = {t}" for n, t in d.values]
+    if d.known:
+        out.append("  pyverus knows this here:")
+        out += [f"    {label}: {text}  (line {line})" for label, text, line in d.known[-12:]]
     return "\n".join(out)
 
 
 def check_file(path, timeout=10.0, only=None, smt_dir=None):
     """Verify every decorated function in one file -> (file-level diagnostics, [Result])"""
     m = Module(path)
-    fns = [f for f in m.functions if not f.tested and (not only or f.name == only)]
+    fns = [f for f in m.functions if not f.tested and not f.broken and (not only or f.name == only)]
     return [unsupported(e, m) for e in all_errors(m)], [verify_function(f, timeout, smt_dir) for f in fns]
 
 
@@ -68,7 +71,17 @@ def _job(args):
 
 def cmd_check(a):
     start, results, file_diags, imported, tested = time.time(), [], [], set(), []
-    jobs = []
+    jobs, original = [], None
+    if a.contract:
+        a.no_cheating = True
+        if len(a.files) != 1:
+            print(f"{paint('error', 'red')}: --contract compares one file with its original")
+            return 2
+        try:
+            original = Module(a.contract)
+        except (SyntaxError, OSError) as e:
+            print(f"{paint('error', 'red')}: cannot read {a.contract}: {e}")
+            return 2
     for path in a.files:
         try:
             m = Module(path)
@@ -76,8 +89,11 @@ def cmd_check(a):
             print(f"{paint('error', 'red')}: cannot read {path}: {e}")
             return 2
         file_diags += [unsupported(e, m) for e in all_errors(m)]
-        bad = {id(e.node) for e in m.errors}
-        jobs += [(path, f.name, a.timeout, a.log_smt) for f in m.functions if not f.tested and (not a.function or f.name == a.function) and id(f.node) not in bad]
+        if original:
+            file_diags += strict.compare(m, original)
+        if a.no_cheating:
+            file_diags += strict.cheats(m, original)
+        jobs += [(path, f.name, a.timeout, a.log_smt) for f in m.functions if not f.tested and (not a.function or f.name == a.function) and not f.broken]
         tested += [n for n in m.tested if not a.function or n == a.function]
         imported |= {x.path for x in m.cache.values()}
     if a.function and not jobs and not tested:
@@ -92,6 +108,18 @@ def cmd_check(a):
         results = [_job(j) for j in jobs]
 
     unchecked = sorted(imported - {Path(p).resolve() for p in a.files})
+    if a.no_cheating:
+        ours = Path(__file__).parent
+        for p in [p for p in unchecked if not p.is_relative_to(ours)]:
+            file_diags.append(Diagnostic("error", f"this file is imported but not checked; add it to the command", str(p), 1, 0, 1, ""))
+        for r in results:
+            if r.empty:
+                r.ok = False
+                for d in r.diagnostics:
+                    d.kind = "error" if "contradict each other" in d.msg else d.kind
+        if not results and not file_diags:
+            print(f"{paint('error', 'red')}: nothing was verified")
+            return 1
     failed = [r for r in results if not r.ok]
     code = 1 if failed or file_diags else 0
     if a.json:
@@ -115,6 +143,8 @@ def cmd_check(a):
     for r in results:
         if r.assumes:
             print(f"note: {r.name} contains {r.assumes} assume(...) statement(s), believed without proof")
+        if r.partial:
+            print(f"note: {r.name} is @verify(partial=True): it may run forever")
     for p in unchecked:
         print(f"note: contracts imported from {p} were used but not checked in this run")
     n = sum(r.ok and not r.trusted for r in results)
@@ -122,6 +152,54 @@ def cmd_check(a):
     if not results and not file_diags and not tested:
         print("note: no functions decorated with @verify, @spec or @proof were found")
     print(paint(f"verification results: {n} verified, {errs} errors", "green" if code == 0 else "red") + f" ({time.time() - start:.1f}s)")
+    return code
+
+
+def cmd_audit(a):
+    from . import audit
+
+    start, jobs = time.time(), []
+    for path in a.files:
+        try:
+            m = Module(path)
+        except (SyntaxError, OSError) as e:
+            print(f"{paint('error', 'red')}: cannot read {path}: {e}")
+            return 2
+        if errs := all_errors(m):
+            print(render(unsupported(errs[0], m)) + f"\n\nfix this first; see `pyverus check {path}`")
+            return 2
+        jobs += [(path, f.name, a.timeout, a.changes) for f in m.functions if f.mode == "exec" and not f.trusted and (not a.function or f.name == a.function)]
+    if not jobs:
+        print(f"{paint('error', 'red')}: no @verify function" + (f" called {a.function}" if a.function else "") + " was found")
+        return 2
+    if a.jobs > 1 and len(jobs) > 1:
+        with cf.ProcessPoolExecutor(a.jobs) as ex:
+            outs = list(ex.map(audit.audit_job, jobs))
+    else:
+        outs = list(map(audit.audit_job, jobs))
+    code = 1 if any(o.verdict in ("weak", "unproved") for o in outs) else 0
+    if a.json:
+        print(json.dumps({"ok": code == 0, "functions": [dataclasses.asdict(o) for o in outs]}, indent=1))
+        return code
+    for o in outs:
+        if o.verdict not in ("weak", "unproved"):
+            continue
+        print(f"{paint('weak contract' if o.verdict == 'weak' else 'error', 'yellow' if o.verdict == 'weak' else 'red')}: {paint(f'{o.name}: {o.msg}', 'bold')}")
+        print(frame(o.path, o.line, o.col, o.end_col, o.source))
+        for c in o.changes:
+            print(f"  this change also keeps the contract: {c.what}  (line {c.line})")
+            if c.values:
+                print("    " + ", ".join(f"{n} = {v}" for n, v in c.values))
+            print(f"    now:    {c.now}\n    before: {c.before}")
+        print()
+    if a.verbose:
+        for o in outs:
+            print(f"  {o.verdict:9}{o.name:32}{o.tried:4} changes {o.seconds:7.2f}s")
+    for o in outs:
+        for note in o.notes:
+            print(f"note: {o.name}: {note}")
+    n = {v: sum(o.verdict == v for o in outs) for v in ("exact", "no gap", "unclear", "weak", "unproved")}
+    print(paint(f"audit results: {n['exact']} exact, {n['no gap']} without a gap found, {n['weak']} weak" + (f", {n['unclear']} unclear" if n["unclear"] else "") + (f", {n['unproved']} not proved" if n["unproved"] else ""), "green" if code == 0 else "red") + f" ({time.time() - start:.1f}s)")
     return code
 
 
@@ -242,7 +320,20 @@ def main(argv=None):
     c.add_argument("--log-smt", metavar="DIR", help="write each query to Z3 as an .smt2 file")
     c.add_argument("--short", action="store_true", help="one line per problem, for editors")
     c.add_argument("-w", "--watch", action="store_true", help="verify again whenever a file is saved")
+    c.add_argument("--no-cheating", action="store_true", help="also fail on everything that is believed instead of proved: assume, @trusted, @tested, partial=True, functions without @verify")
+    c.add_argument("--contract", metavar="ORIGINAL", help="also fail if the contracts in the file differ from those in ORIGINAL (implies --no-cheating)")
     c.set_defaults(run=lambda a: cmd_watch(a) if a.watch else cmd_check(a))
+    u = sub.add_parser("audit", help="look for contracts that are too weak: change the code and see whether it still verifies (this executes the files)")
+    u.add_argument("files", nargs="+")
+    u.add_argument("-f", "--function", help="only this function (methods are written Class.method)")
+    u.add_argument("-t", "--timeout", type=float, default=1, help="seconds per proof obligation (default 1)")
+    u.add_argument("-j", "--jobs", type=int, default=1, help="functions to audit at the same time")
+    u.add_argument("-m", "--changes", type=int, default=40, help="changes to try for each function (default 40)")
+    u.add_argument("-v", "--verbose", action="store_true", help="list every function")
+    u.add_argument("--json", action="store_true", help="machine-readable output")
+    u.set_defaults(run=cmd_audit)
+    k = sub.add_parser("skill", help="print instructions for an LLM that writes code to be verified")
+    k.set_defaults(run=lambda a: print((Path(__file__).parent / "SKILL.md").read_text(), end="") or 0)
     t = sub.add_parser("test", help="run @tested functions on generated inputs, looking for one that breaks the contract (this executes the files)")
     t.add_argument("files", nargs="+")
     t.add_argument("-f", "--function", help="only this function")

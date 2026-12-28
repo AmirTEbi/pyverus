@@ -17,6 +17,7 @@ source ──► frontend.py ──► vcgen.py ──────────�
 | `vcgen.py` | proof obligations, ownership, termination | `vir` |
 | `smt.py` | axioms for lists, dicts, sets; trigger selection | `vstd`, `vir/prelude`, `triggers_auto` |
 | `solve.py` | solver settings, counterexamples | `air` |
+| `strict.py`, `audit.py` | is something believed without proof; is the contract too weak | `--no-cheating`; none |
 | `prelude.py`, `lib.py` | definition of `sum`; lemmas | `vstd` |
 
 ## Taken from Verus
@@ -56,6 +57,10 @@ With these rules a mutable object can be modelled as a plain value, without a mo
 
 **Tested functions.** `testing.py` turns the contract of a `@tested` function into Python code and lets [Hypothesis](https://hypothesis.readthedocs.io) search for an input that breaks it. It shares the contract language with the verifier, but nothing it finds is used as a proof. For the verifier, `@tested` equals `@trusted`. A test in which no input satisfies `requires` counts as a failure, because nothing was tested.
 
+**Audit.** `audit.py` asks whether a contract leaves something open. First it takes two arbitrary outcomes that both satisfy `ensures` and tries to prove that they are equal. This looks at the contract alone. If that fails, it verifies changed versions of the function. A changed version that verifies is run next to the original on generated inputs, because many changes make no difference, such as `<` instead of `<=` when equal values are treated the same. Only a visible difference is reported. A change can also be rejected because an invariant or `assert` no longer holds, although the contract would allow it. So the absence of findings proves nothing, and the verdicts say so.
+
+**No cheating.** `strict.py` looks only at how a file is written and never influences a proof. `--contract` compares syntax trees, so comments and layout may change. It also refuses new definitions of names that the original uses with their usual meaning, such as a new `max`.
+
 ## What you have to trust
 
 A result of "verified" means the contract holds, provided that:
@@ -78,6 +83,8 @@ pyverus is a young tool and has not been reviewed by verification experts. Do no
 | `test_consistency.py` | Do the known facts ever prove `False`, which would make every proof worthless? |
 | `test_accepts.py` | Are correct programs proved? |
 | `test_testing.py` | Does `pyverus test` catch broken NumPy and pandas code, and pass correct code? |
+| `test_strict.py` | Is every known way to cheat, or to change a contract, refused? |
+| `test_audit.py` | Are weak contracts found, and good ones left alone? |
 | `test_cli.py` | Do the command line and the erased programs behave? |
 
 `python tests/test_differential.py 0 500` runs more random programs. The axioms about the size measure (`rank`) are not covered by `test_axioms.py`; they are few and follow Verus' `height` axioms.

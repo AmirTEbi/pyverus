@@ -78,6 +78,7 @@ class FuncInfo:
     trusted: bool = False
     tested: bool = False  # like trusted, but `pyverus test` looks for counterexamples
     partial: bool = False
+    broken: bool = False  # its signature or contract has an error, which is in Module.errors
     cls: "ClassInfo | None" = None
     params: list = field(default_factory=list)  # [(name, Ty)]
     defaults: dict = field(default_factory=dict)
@@ -134,10 +135,10 @@ def is_docstring(s):
 
 
 class Module:
-    def __init__(self, path, name=None, classes=None, loading=(), cache=None):
+    def __init__(self, path, name=None, classes=None, loading=(), cache=None, source=None):
         self.path = Path(path).resolve()
         self.name = name or self.path.stem
-        self.source = self.path.read_text()
+        self.source = self.path.read_text() if source is None else source
         self.classes = classes if classes is not None else {}  # shared by all modules of a run
         self.cache = cache if cache is not None else {}
         self.loading = (*loading, self.path)
@@ -362,7 +363,11 @@ class Module:
                 except Unsupported as e:
                     self.scope[f.name] = Opaque(f"verified code cannot use this @tested function: {e.msg}")
             else:
-                self._try(lambda: self._signature(f))
+                try:
+                    self._signature(f)
+                except Unsupported as e:
+                    f.broken = True
+                    self.errors.append(e)
         self.functions = [f for f in self.functions if not (f.tested and isinstance(self.scope.get(f.name), Opaque))]
 
     def _try(self, fn):
