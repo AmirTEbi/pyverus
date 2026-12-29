@@ -5,6 +5,7 @@ For each program we run CPython first. Then
   * otherwise a *wrong* claim about the result must be rejected (soundness), and
     the right claim should be proved when there are no loops (usefulness)."""
 import random
+from collections import Counter, deque
 
 import pytest
 from util import check
@@ -35,7 +36,7 @@ class Gen:
             lambda: f"xs[{r.choice(['1', '-2', 'a', 'b'])}]", lambda: f"xs.count({e()})", lambda: "sum(xs)", lambda: "len(st)", lambda: "len(d)",
             lambda: f"d[{e()}]", lambda: f"d.get({e()}, {e()})", lambda: f"({e()} >> 1)", lambda: f"({e()} << 2)", lambda: f"(~{e()})",
             lambda: f"int({self.bool_(d - 1)})", lambda: "ord(s[0])", lambda: "len(s)", lambda: f"({r.choice('ab')} ** 2)",
-            lambda: "max(xs)", lambda: "min(xs)", self.pick, self.pick, lambda: "xs.index(a)", self.lit, lambda: "a", lambda: "b",
+            lambda: "max(xs)", lambda: "min(xs)", self.pick, self.pick, lambda: f"Counter(xs)[{e()}]", lambda: "len(Counter(xs))", lambda: "deque(xs)[0]", lambda: "sum(d.values())", lambda: "xs.index(a)", self.lit, lambda: "a", lambda: "b",
         ])()  # fmt: skip
 
     def bool_(self, d=1):
@@ -46,13 +47,13 @@ class Gen:
             lambda: f"({self.bool_(0)} and {self.bool_(0)})" if d else "True", lambda: f"({self.bool_(0)} or {self.bool_(0)})" if d else "False",
             lambda: f"(not {self.bool_(0)})" if d else "(a == b)", lambda: "all(x > 0 for x in xs)", lambda: "any(x == a for x in xs)",
             lambda: f"({r.choice(['s', repr('ab')])} == s[:2])" if d else "(s == 'ab')", lambda: "('a' in s)", lambda: f"(s {r.choice(['<', '<=', '>', '>='])} {r.choice([chr(39) + 'ab' + chr(39), 's[1:]', chr(39) + 'a' + chr(39)])})", lambda: f"((a, {e()}) {r.choice(['<', '<=', '>', '>='])} (b, {e()}))", lambda: "s.startswith('a')",
-            lambda: "bool(xs)",
+            lambda: "bool(xs)", lambda: f"(xs and xs[0] > {e()})" if d else "(not xs)", lambda: f"(not s or {e()} == 1)", lambda: f"({e()} in d.values())", lambda: f"((a, {e()}) in d.items())", lambda: "(xs[::-1] == xs)", lambda: "(s == s[::-1])", lambda: "(b in deque(xs))",
         ])()  # fmt: skip
 
     def list_(self):
         r, e = self.r, lambda: self.int_(1)
         return r.choice([
-            lambda: f"xs + [{e()}]", lambda: f"[{e()}, {e()}]", lambda: "xs[1:]", lambda: "xs[:-1]", lambda: "xs[-2:]", lambda: "xs[1:9]", lambda: "xs[:abs(a)]", lambda: "xs[abs(b):]", lambda: f"[x for x in xs if x > {self.lit()}]", lambda: f"[x * 2 for x in xs if x != a]", lambda: "[i for i in range(4) if i % 2 == 0]", lambda: "xs[:2] + xs[2:]", lambda: "xs.copy()",
+            lambda: f"xs + [{e()}]", lambda: f"[{e()}, {e()}]", lambda: "xs[1:]", lambda: "xs[:-1]", lambda: "xs[-2:]", lambda: "xs[::-1]", lambda: "list(deque(xs))", lambda: "xs[1:9]", lambda: "xs[:abs(a)]", lambda: "xs[abs(b):]", lambda: f"[x for x in xs if x > {self.lit()}]", lambda: f"[x * 2 for x in xs if x != a]", lambda: "[i for i in range(4) if i % 2 == 0]", lambda: "xs[:2] + xs[2:]", lambda: "xs.copy()",
             lambda: f"[x + {self.lit()} for x in xs]", lambda: f"[{e()}] * 3", lambda: "sorted(xs)", self.dict_sorted, self.dict_sorted, self.sorted_, self.sorted_, lambda: f"[k[1] for k in {self.sorted_pairs()}]", lambda: "[i * i for i in range(3)]",
             lambda: "[i for i in range(1, 4)]", lambda: "list(range(5, 0, -2))",
         ])()  # fmt: skip
@@ -97,7 +98,9 @@ class Gen:
             lambda: ["xs[0], xs[1] = xs[1], xs[0]"], lambda: ["xs[0] += 1"], lambda: ["xs.reverse()"], lambda: ["xs.sort()"], lambda: [f"xs.sort({self.sort_args()})"], lambda: [f"xs.sort({self.sort_args()})"], lambda: ["del xs[0]"], lambda: [f"xs.remove({e()})"],
             lambda: [f"xs += [{e()}]"], lambda: [f"ys{k} = xs", f"ys{k}.append({self.lit()})", f"xs = ys{k}"],
             lambda: [f"st.add({e()})"], lambda: [f"st.discard({e()})"], lambda: ["st = set(xs)"], lambda: [f"st = st {r.choice('|&-')} {{1, 2}}"], lambda: [f"st.remove({e()})"],
-            lambda: [f"d[{e()}] = {e()}"], lambda: [f"del d[{e()}]"], lambda: [f"a = d.pop({e()})"], lambda: ["s = s + 'b'"], lambda: ["s = s[1:]"], lambda: ["s = 'x' + s"],
+            lambda: [f"d[{e()}] = {e()}"], lambda: [f"del d[{e()}]"], lambda: [f"a = d.pop({e()})"], lambda: ["s = s + 'b'"], lambda: ["s = s[1:]"], lambda: ["s = 'x' + s"], lambda: ["s = s[::-1]"],
+            lambda: [f"a = d.setdefault({e()}, {e()})"], lambda: [f"d.update({{{e()}: {e()}}})"], lambda: [f"st.update([{e()}, {e()}])"], lambda: [f"c{k} = Counter(xs)", f"c{k}[{e()}] += 1", f"d = dict(c{k})"],
+            lambda: [f"q{k} = deque(xs)", f"q{k}.appendleft({e()})", f"a = q{k}.pop()", f"xs = list(q{k})"], lambda: [f"q{k} = deque(xs)", f"b = q{k}.popleft()", f"q{k}.append({e()})", f"xs = list(q{k})"],
         ]  # fmt: skip
         if depth:
             opts += [lambda: [f"if {self.bool_()}:", *self.block(depth - 1), "else:", *self.block(depth - 1)]] * 4
@@ -168,7 +171,7 @@ def one(seed, tmp_path):
     inp = {k: r.choice(v) for k, v in INPUTS.items()}
     src = "\n".join("    " + x for x in [*body, RET])
     plain = "\n".join(x for x in src.splitlines() if "decreases(" not in x)
-    ns: dict = {}
+    ns: dict = {"Counter": Counter, "deque": deque}
     exec(f"def f({', '.join(TYPES)}):\n{plain}", ns)
     import copy
 
@@ -186,7 +189,7 @@ def one(seed, tmp_path):
 
     def claim(vals):
         es = "\n".join(f"    ensures(lambda r: r[{SHOWN.index(k)}] == {lit(v)})" for k, v in vals.items())
-        return f"@verify\ndef f({params}) -> {ret}:\n{pins}\n{es}\n{start}\n{src}\n"
+        return f"from collections import Counter, deque\n@verify\ndef f({params}) -> {ret}:\n{pins}\n{es}\n{start}\n{src}\n"
 
     if res is None:
         code = claim({})

@@ -2,6 +2,30 @@
 
 Versions follow [semantic versioning](https://semver.org). Before 1.0, a new minor version may change what is accepted. A fix for accepting a *wrong* program is always listed under **Soundness**.
 
+## 0.8.0 - 2026-12-29
+
+### Soundness
+- A loop variable that holds a whole pair, as in `for p in enumerate(xs)`, `zip(...)` or `d.items()`, was not recognised as sharing its mutable parts with the collection. A change such as `q = p; q[1].append(1)` went unnoticed, so a false statement about the collection could be proved. This affects all earlier versions. Such changes are now refused. A new test compares over 400 programs of this kind with Python.
+
+### Added
+- Ordinary classes with a verified `__init__`, `@property`, `@staticmethod`, `__len__` and `__contains__`.
+- `@rule`: a fact that always holds for the objects of a class. It is proved whenever an object is created, changed, returned or passed on, and can be used everywhere else.
+- `collections.deque` and `collections.Counter`.
+- Contracts for parts of `math`, `bisect`, `heapq` and `random`. They are believed, not proved, and the ones you use are listed.
+- `Sequence`, `Iterable`, `Collection` and `Mapping` as names for `list` and `dict`.
+- `if xs:` and `not xs` for lists, strings, dicts and sets, also inside `and` and `or`.
+- `setdefault` and `update`, `in d.values()` and `in d.items()`, `list(d)`, list comprehensions over sets and dicts, `xs[::-1]`, `range` with a computed step.
+- String methods such as `upper`, `strip`, `split`, `join`, `replace` and `find`, and `int(s)`. Little can be proved about their results.
+- `pyverus check -f withdraw` also finds `Account.withdraw`.
+- `examples/09_classes.py`.
+
+### Changed
+- `pyverus audit` also tries to change each field of an object that the function may modify. So it finds contracts that forget to say what stays the same.
+- Counterexamples use short lists and small numbers where possible.
+- `forall` and `exists` work out the type of their variable from how it is used.
+- An error in a class is reported once, with the reason, and no longer as an internal error.
+- pyverus now refuses `==` between objects of ordinary classes, and between Counters.
+
 ## 0.7.1 - 2026-12-29
 
 ### Soundness

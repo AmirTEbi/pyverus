@@ -51,6 +51,14 @@ With these rules a mutable object can be modelled as a plain value, without a mo
 - A function with `raises(LookupError, ...)` may raise a subclass, so `except KeyError` may or may not catch it. Both are considered.
 - A handler never excuses a broken `requires`, a failed proof or a possible `None`.
 
+**Classes.** An object of an ordinary class is modelled as the tuple of its fields, like a dataclass. That is safe because the ownership rules forbid two names for one object, and because `==`, which would ask about identity, is refused. All fields must be set at the top level of `__init__` before `self` is used in any other way, so no half-built object is ever visible.
+
+**Rules.** A `@rule` is assumed for every parameter, for every result of a call and, after a call, for every argument it may have changed. In return it is proved wherever an object leaves the function: as an argument, as a result, as a changed parameter, on normal and exceptional exit. It also counts for objects inside lists, dicts, tuples, unions and fields. It is not assumed for `self` in `__init__`. Rules for classes that contain themselves are refused, because the assumption would need a proof by induction. Verus calls this a type invariant.
+
+**`deque` and `Counter`** are modelled as a list and a dict, but are separate types, so that only operations with the same meaning are accepted. Comparing Counters is refused, because Python treats a missing key and a count of 0 as equal there.
+
+**String methods** are unknown functions with a few facts, such as "`strip` does not make a string longer". So they can be named in contracts, but little can be proved about them.
+
 **Sorting.** Each different key gets its own function `sortby`, with a map from new to old positions. The axioms say that this map is one-to-one, that keys are in order, and that ties keep their order. Only one list satisfies all three, so nothing is lost. `min` and `max` with a key are the first item of such a sort. Variables used in the key are extra arguments of the function. A key may not read the list that `.sort()` is working on, because CPython shows it as empty at that moment.
 
 **Sorting dicts and sets** starts from a list in an unknown order: `slist(s, o)` lists the set `s` in order number `o`, and each run of the code gets a new, unknown `o`. If the key contains the whole item or the dict key, no two items tie and the result does not depend on `o`. Only then can it be named in a contract.
@@ -66,8 +74,8 @@ With these rules a mutable object can be modelled as a plain value, without a mo
 A result of "verified" means the contract holds, provided that:
 
 1. pyverus itself is correct, including the axioms in `smt.py`, and so is Z3.
-2. Functions marked `@trusted` or `@tested` meet their contracts and raise only what they declare, and every `assume` is true. All are listed in the output.
-3. Unverified code that calls verified functions respects their contracts: the annotated types, the `requires` clauses, and no aliasing between arguments. `PYVERUS_CHECK=1` checks the types and the `requires` clauses that can be executed, but not aliasing.
+2. Functions marked `@trusted` or `@tested` meet their contracts and raise only what they declare, and every `assume` is true. This includes the contracts for the standard library in `src/pyverus/contracts`. All are listed in the output.
+3. Unverified code that calls verified functions respects their contracts: the annotated types, the `requires` clauses, the `@rule`s of objects, and no aliasing between arguments. `PYVERUS_CHECK=1` checks the types and the `requires` clauses that can be executed, but not rules or aliasing.
 4. Nobody replaces functions or classes at run time (monkeypatching).
 5. The program does not run out of memory or stack. Python's recursion limit is not modelled, so neither is catching `RecursionError` or `MemoryError` with a broad `except Exception`.
 
@@ -82,6 +90,9 @@ pyverus is a young tool and has not been reviewed by verification experts. Do no
 | `test_differential.py` | On random programs, does the verifier ever contradict CPython? |
 | `test_consistency.py` | Do the known facts ever prove `False`, which would make every proof worthless? |
 | `test_accepts.py` | Are correct programs proved? |
+| `test_classes.py`, `test_classes_cli.py` | The same questions for classes, rules, `deque`, `Counter` and library contracts |
+| `test_aliasing.py` | If a part of a container is changed through another name, is that always noticed or refused? |
+| `test_library.py` | Are the contracts for the standard library true of the real functions? |
 | `test_testing.py` | Does `pyverus test` catch broken NumPy and pandas code, and pass correct code? |
 | `test_strict.py` | Is every known way to cheat, or to change a contract, refused? |
 | `test_audit.py` | Are weak contracts found, and good ones left alone? |
@@ -91,9 +102,12 @@ pyverus is a young tool and has not been reviewed by verification experts. Do no
 
 ## Known gaps, and possible next steps
 
-- Generic classes, inheritance.
+- Generic classes, inheritance, `Enum`, `Literal`, class variables.
+- `defaultdict`, `OrderedDict`, regular expressions.
+- Saying in a contract that nothing changed if an exception was raised.
+- Showing that `min(words) <= max(words)` says something about their first letters; more facts about string methods.
 - Exceptions with data (custom fields, `e.args`), `except*`, `with` for real context managers.
-- Sort keys that call `@verify` functions, `list(d.items())`, and other uses of dict order.
+- Sort keys that call `@verify` functions, `sum(d.values())`, and everything that depends on dict order.
 - Set and dict comprehensions.
 - `float`: this would need either real-number approximations, which are unsound, or Z3's slow exact floats.
 - A real editor extension that shows counterexamples; the VS Code tasks show only messages.

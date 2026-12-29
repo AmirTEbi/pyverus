@@ -149,6 +149,10 @@ Try them in this order.
 - `xs[i]` needs `0 <= i < len(xs)`. A negative position is allowed only as a literal, such as `xs[-1]`.
 - Slices past the end are shortened, as in Python. A computed bound, as in `xs[:n]`, must not be negative. Inside contracts a negative computed bound counts as 0.
 - A loop variable cannot be used after its loop.
+- `if xs:` works for lists, strings, dicts and sets, but `xs or ys` as a value does not. Use `xs if xs else ys`.
+- `Sequence[int]` and `Iterable[int]` mean `list[int]`, and `Mapping` means `dict`. A tuple or a generator is not accepted there.
+- Methods such as `s.upper()`, `s.split(",")` and `s.replace(a, b)` can be used in code and in contracts, but pyverus hardly knows what they do. It knows that the same input gives the same result, so `ensures(lambda r: r == s.strip().lower())` can be proved, and `s.upper().isupper()` cannot.
+- The order of a set or dict is treated as unknown, also in `list(d)` and `[k for k in d]`. Use `sorted(...)` if the order matters.
 - Calls that change something (`xs.pop()`) must be a statement of their own or `x = xs.pop()`.
 - Inside contracts nothing is checked for crashes: an out-of-range `xs[i]` there is just an unknown value. Write the bounds in, as in `implies(0 <= i < len(xs), ...)`.
 
@@ -208,7 +212,47 @@ or break ties with the dict key, which is unique: `key=lambda kv: (kv[1], kv[0])
 
 See [examples/07_sorting.py](../examples/07_sorting.py).
 
-## 11. Using verified functions from ordinary code
+## 11. Classes
+
+A `@dataclass` works as it is. An ordinary class needs a verified `__init__`:
+
+```python
+class Account:
+    @verify
+    def __init__(self, owner: str) -> None:
+        ensures(self.owner == owner and self._balance == 0)
+        self.owner = owner
+        self._balance = 0
+        self._history: list[int] = []
+
+    @rule
+    def never_negative(self) -> bool:
+        return self._balance >= 0
+```
+
+- Set every field directly in `__init__`, not inside an `if` or a loop. pyverus reads the type from the value or the parameter. If it cannot, write it: `self._history: list[int] = []`.
+- **`@rule`** states something that is true of every object of this class, always. You do not repeat it in `requires` and `ensures`. pyverus assumes it for every object it receives, and proves it again when an object is created, passed to a function, returned, or left behind by an exception. In between, a method may break it for a moment.
+- Callers see only the contracts, so a method that changes `self` should also say what stays the same, for example `self.owner == old(self.owner)`.
+- After a caught exception, nothing is known about an object that the function was allowed to change, except its rules.
+- `@property` and `@staticmethod` go above `@verify`. `__len__` and `__contains__` work with `len(x)` and `k in x`.
+- `==` between objects of an ordinary class is refused, because Python then asks whether they are the *same* object. Compare their fields.
+
+Not supported: inheritance, generic classes, `Enum`, other special methods such as `__eq__`, and class variables. Rules are not checked by `PYVERUS_CHECK=1`, and code outside pyverus can break them by setting a field. See [examples/09_classes.py](../examples/09_classes.py).
+
+### The standard library
+
+`deque` and `Counter` are built in. For these functions pyverus comes with contracts:
+
+| Module | Functions |
+|---|---|
+| `math` | `isqrt`, `gcd`, `factorial`, `comb` |
+| `bisect` | `bisect`, `bisect_left`, `bisect_right`, `insort` (lists of `int`) |
+| `heapq` | `heappush`, `heappop`, `heapify` (lists of `int`) |
+| `random` | `randint`, `randrange`, `choice`, `shuffle`, `sample`, `seed` |
+
+These contracts are believed, not proved, and `pyverus check` lists the ones you use. The tests of pyverus try each of them on many inputs. They are ordinary files in [src/pyverus/contracts](../src/pyverus/contracts), where you can read exactly what is promised. For any other library function, write such a wrapper yourself with `@trusted` or `@tested`.
+
+## 12. Using verified functions from ordinary code
 
 pyverus checks calls between verified functions. It cannot see calls from other code, such as a notebook or a script. There, a proof only helps if the caller respects `requires` and the types.
 
@@ -221,7 +265,7 @@ pyverus.runtime.ContractError: max_of: the caller broke `requires(len(xs) > 0)`
 
 It also checks that `@trusted` functions keep their promises. Clauses that only the verifier understands, such as `forall` and `@spec` functions, are skipped. It is off by default because it takes time.
 
-## 12. NumPy, pandas and other libraries
+## 13. NumPy, pandas and other libraries
 
 pyverus cannot *prove* anything about NumPy or pandas. Most of their code is not Python, and calculations with `float` are rounded. What it can do is *test* your contract on many inputs. Write `@tested` instead of `@verify`:
 
@@ -271,7 +315,7 @@ Ordinary types (`int`, `float`, `str`, `list[int]`, dataclasses and so on) need 
 
 **Combining both.** Verified code may call a `@tested` function with simple types, such as `list[int]`, and then relies on its contract. The output says so. Put as much logic as you can in `@verify` functions, and keep the NumPy part small.
 
-## 13. Is the contract strong enough?
+## 14. Is the contract strong enough?
 
 `average` in section 2 is verified. But its contract only says that the result lies between `a` and `b`. `pyverus audit file.py` finds this:
 
@@ -295,9 +339,9 @@ A function that simply returns `a` would be verified too. If that is not accepta
 - **`weak` is a question, not an error.** Sometimes several results are fine, for example any position of a repeated item.
 - **`exact` does not mean right.** A contract can say exactly the wrong thing. Only you can judge that.
 - For a function with `raises(E, condition)`, a common finding is that raising is optional. Say in `ensures` what must be true when the function returns.
-- `audit` runs your functions and changed versions of them, including any `@trusted` functions they call. The warning in section 12 applies.
+- `audit` runs your functions and changed versions of them, including any `@trusted` functions they call. The warning in section 13 applies.
 
-## 14. Code written by an LLM
+## 15. Code written by an LLM
 
 An LLM can write the code and the proof. You own the contract, because it is the only part that says what you want.
 
@@ -319,6 +363,6 @@ Without an original file, `pyverus check --no-cheating solution.py` does the sec
 
 `check` never runs the code. `test` and `audit` do, so use those only in a container if you have not read the code. Code under `if __name__ == "__main__":` is not checked by any of them.
 
-## 15. Where to start
+## 16. Where to start
 
 Work through `examples/` in order. For practice, delete an invariant from `02_search_and_sort.py` and see what the error says, then try to write it back yourself.

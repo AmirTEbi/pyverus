@@ -5,6 +5,7 @@ are none. In return it works for any Python, including NumPy and pandas."""
 from __future__ import annotations
 
 import ast
+import collections
 import contextlib
 import copy
 import dataclasses
@@ -26,6 +27,7 @@ from hypothesis import HealthCheck, Phase, assume, errors, given, settings
 from hypothesis import strategies as st
 
 from . import runtime
+from . import typesys as T
 from .inputs import Array, Between, Columns
 
 CONTRACT = {"requires", "ensures", "raises", "modifies"}
@@ -187,13 +189,22 @@ def same(a, b):
         return all(same(x, y) for x, y in zip(a.ravel().tolist(), b.ravel().tolist()))
     if isinstance(a, (list, tuple)):
         return len(a) == len(b) and all(map(same, a, b))
-    if isinstance(a, dict):
+    if isinstance(a, dict) and not isinstance(a, collections.Counter):
         return list(a) == list(b) and all(same(a[k], b[k]) for k in a)
     if dataclasses.is_dataclass(a):
         return all(same(getattr(a, f.name), getattr(b, f.name)) for f in dataclasses.fields(a))
     if a != a and b != b:
         return True
+    if plain_object(a):
+        return vars(a).keys() == vars(b).keys() and all(same(v, vars(b)[k]) for k, v in vars(a).items())
+    if isinstance(a, collections.deque):
+        return a.maxlen == b.maxlen and same(list(a), list(b))
     return bool(a == b)
+
+
+def plain_object(a):
+    """An object that == compares by identity, so its fields have to be compared instead."""
+    return hasattr(a, "__dict__") and type(a).__eq__ is object.__eq__ and not isinstance(a, (type, types.FunctionType, types.ModuleType))
 
 
 def show(v):
@@ -205,6 +216,10 @@ def show(v):
         return f"Series({v.tolist()}, index={list(v.index)}, name={v.name!r})"
     if np and isinstance(v, np.ndarray):
         return f"array({v.tolist()}, dtype={v.dtype})" + (f"  # shape {v.shape}" if v.size == 0 else "")
+    if plain_object(v) and type(v).__repr__ is object.__repr__:
+        return f"{type(v).__name__}({', '.join(f'{k}={show(x)}' for k, x in vars(v).items())})"
+    if type(v) is list:
+        return f"[{', '.join(map(show, v))}]"
     return repr(v)
 
 
@@ -333,6 +348,12 @@ def strategy(t, dims=None, where="this value"):
         return st.one_of([rec(a) for a in args])
     if origin is typing.Literal:
         return st.sampled_from(args)
+    if origin in runtime.ABSTRACT and args:
+        return rec(runtime.ABSTRACT[origin][args])
+    if origin is collections.deque and args:
+        return st.lists(rec(args[0]), max_size=SIZE + 1).map(collections.deque)
+    if origin is collections.Counter and args:
+        return st.lists(rec(args[0]), max_size=SIZE + 1).map(collections.Counter)
     if origin in (list, set, frozenset) and args:
         return {list: st.lists, set: st.sets, frozenset: st.frozensets}[origin](rec(args[0]), max_size=SIZE + 1)
     if origin is dict and args:
@@ -610,16 +631,51 @@ class Comparison:
             if f.cls:
                 self.owner = getattr(self.owner, f.cls.name)
             self.fn = getattr(self.owner, f.node.name)
-            hints = typing.get_type_hints(self.fn, include_extras=True)
             self.params = list(inspect.signature(self.fn).parameters)
-            if f.cls:
-                hints[self.params[0]] = self.owner
+            if f.cls and not f.static and not self.params or f.static or f.init or f.prop:
+                raise SetupError("changed versions of __init__, properties and static methods are not run")
             self.requires = Contract(self.fn, {"requires"}).requires
-            self.inputs = st.fixed_dictionaries({p: strategy(hints[p], {}, f"`{p}`") for p in self.params})
+            self.inputs = st.fixed_dictionaries({p: self.make(t) for p, t in f.params})
         except SetupError as e:
             self.why = e.msg
         except Exception as e:
             self.why = f"{type(e).__name__}: {e}"
+
+    def make(self, ty):
+        """A strategy for a type as the verifier sees it. Objects are built without __init__, and
+        kept if the @rules of their class hold."""
+        if ty in (T.INT, T.BOOL, T.STR, T.NONE):
+            return strategy({T.INT: int, T.BOOL: bool, T.STR: str, T.NONE: None}[ty])
+        if isinstance(ty, T.VarT):
+            return ints()
+        if isinstance(ty, T.ListT):
+            return st.lists(self.make(ty.elem), max_size=SIZE + 1)
+        if isinstance(ty, T.DequeT):
+            return st.lists(self.make(ty.elem), max_size=SIZE + 1).map(collections.deque)
+        if isinstance(ty, T.CounterT):
+            return st.lists(self.make(ty.elem), max_size=SIZE + 1).map(collections.Counter)
+        if isinstance(ty, T.SetT):
+            return st.sets(self.make(ty.elem), max_size=SIZE + 1)
+        if isinstance(ty, T.DictT):
+            return st.dictionaries(self.make(ty.key), self.make(ty.val), max_size=SIZE)
+        if isinstance(ty, T.TupleT):
+            return st.tuples(*map(self.make, ty.elems))
+        if isinstance(ty, T.UnionT):
+            return st.one_of(*map(self.make, ty.members))
+        info = self.f.module.classes[ty.name]
+        cls = getattr(_loaded(str(info.module.path)) if info.module is not self.f.module else sys.modules[Path(self.f.module.path).stem], ty.name)
+
+        def build(values):
+            x = object.__new__(cls)
+            for k, v in values.items():
+                object.__setattr__(x, k, v)
+            return x
+
+        def fits(x):
+            with runtime.running_specs():
+                return all(getattr(x, m.node.name)() for m in info.rules)
+
+        return st.deferred(lambda: st.fixed_dictionaries({n: self.make(t) for n, t in info.fields}).map(build).filter(fits))
 
     def compile(self, node):
         """The changed function, without annotations, next to the original's globals."""
@@ -673,7 +729,7 @@ class Comparison:
                     assume(False)
             a, b = self.outcome(self.fn, args), self.outcome(new, args)
             ran.append(1)
-            if a != b:
+            if not same(a, b):
                 last[:] = [[(p, show(v)) for p, v in args.items()], self.text(a), self.text(b)]
                 raise Differs
 

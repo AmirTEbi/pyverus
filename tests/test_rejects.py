@@ -55,7 +55,7 @@ CASES = [
     ("break_then_else", "@verify\ndef f(b: bool) -> None:\n    x = 0\n    for i in range(1):\n        if b:\n            break\n    else:\n        x = 1\n    assert x == 1", "assertion"),
     ("mutate_while_iterating", "@verify\ndef f(xs: list[int]) -> None:\n    modifies(xs)\n    for x in xs:\n        xs.append(x)", "iterated over"),
     ("mutate_dict_while_iterating", "@verify\ndef f(d: dict[int, int]) -> None:\n    modifies(d)\n    for k in d:\n        d[k] = 0", "iterated over"),
-    ("dict_order", "@verify\ndef f(d: dict[int, int]) -> list[int]:\n    return [k for k in d]", "no fixed order"),
+    ("dict_order", "@verify\ndef f(d: dict[int, int]) -> list[int]:\n    ensures(lambda r: all(r[i] <= r[j] for j in range(len(r)) for i in range(j)))\n    return [k for k in d]", "postcondition"),
     # ---- exceptions
     ('try_wrong_handler', '@verify\ndef f(d: dict[int, int]) -> int:\n    try:\n        return d[1]\n    except IndexError:\n        return 0', 'key'),
     ('try_negative_index_does_not_raise', '@verify\ndef f(xs: list[int], i: int) -> int:\n    ensures(lambda r: implies(i < 0, r == 0))\n    try:\n        return xs[i]\n    except IndexError:\n        return 0', 'index'),

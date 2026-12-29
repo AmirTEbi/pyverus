@@ -10,7 +10,13 @@ from pathlib import Path
 from . import runtime
 from .typesys import *
 
-DSL = set(runtime.STUBS) | {"verify", "spec", "proof", "trusted", "tested"}
+DSL = set(runtime.STUBS) | {"verify", "spec", "proof", "trusted", "tested", "rule"}
+# Modules of the standard library whose contracts come with pyverus, in pyverus/contracts
+LIBRARY = {"math", "bisect", "random", "heapq"}
+PLAIN_DUNDER = ("__init__", "__len__", "__contains__", "__repr__", "__str__")
+
+
+ABSTRACT = ("Sequence", "Iterable", "Collection", "Mapping", "Hashable")
 
 
 class Unsupported(Exception):
@@ -39,6 +45,13 @@ class Alias:
     node: ast.expr
     module: "Module"
     busy: bool = False
+
+
+@dataclass
+class Library:
+    """`import math`: the module as a whole."""
+
+    module: "Module"
 
 
 @dataclass
@@ -80,6 +93,9 @@ class FuncInfo:
     partial: bool = False
     broken: bool = False  # its signature or contract has an error, which is in Module.errors
     cls: "ClassInfo | None" = None
+    prop: bool = False  # @property
+    static: bool = False  # @staticmethod
+    rule: bool = False  # @rule: a condition that holds for every object of the class
     params: list = field(default_factory=list)  # [(name, Ty)]
     defaults: dict = field(default_factory=dict)
     ret: Ty = NONE
@@ -96,6 +112,10 @@ class FuncInfo:
     def key(self):
         return f"{self.module.name}:{self.name}"
 
+    @property
+    def init(self):
+        return self.cls is not None and self.node.name == "__init__"
+
 
 @dataclass
 class ClassInfo:
@@ -106,6 +126,11 @@ class ClassInfo:
     fields: list = field(default_factory=list)
     defaults: dict = field(default_factory=dict)
     methods: dict = field(default_factory=dict)
+    plain: bool = False  # not a dataclass: made by __init__, and == compares identity
+
+    @property
+    def rules(self):
+        return [m for m in self.methods.values() if isinstance(m, FuncInfo) and m.rule]
 
 
 def ghost_call(stmt, names, scope):
@@ -174,7 +199,8 @@ class Module:
                 self._import_from(s)
             elif isinstance(s, ast.Import):
                 for a in s.names:
-                    self._bind((a.asname or a.name).split(".")[0], Opaque("only `from module import name` is understood"))
+                    lib = self._library(a.name)
+                    self._bind((a.asname or a.name).split(".")[0], Library(lib) if lib else Opaque("only `from module import name` is understood"))
             elif isinstance(s, (ast.FunctionDef, ast.ClassDef)):
                 self._bind(s.name, Opaque("not understood"))
                 later.append(s)
@@ -199,6 +225,8 @@ class Module:
                 except Unsupported as e:
                     self.errors.append(e)
                     self.scope[s.name] = Opaque("its definition has an error")
+                if isinstance(self.scope[s.name], Opaque):  # its methods go too; _skipped reports them
+                    self.functions = [f for f in self.functions if not (f.cls and f.cls.node is s)]
             elif self._decorated(s):
                 self.errors.append(Unsupported(s, self.scope[s.name].why))
         self._skipped()
@@ -207,7 +235,7 @@ class Module:
         """Nothing that asks to be verified may be left out silently."""
         seen = {id(f.node) for f in self.functions} | {id(e.node) for e in self.errors}
         whole = {(a.asname or a.name) for n in ast.walk(self.tree) if isinstance(n, ast.Import) for a in n.names if a.name == "pyverus"}
-        marks = ("verify", "spec", "proof", "trusted")
+        marks = ("verify", "spec", "proof", "trusted", "rule")
         owner = {id(b): c for c in ast.walk(self.tree) if isinstance(c, ast.ClassDef) for b in c.body}
         for n in ast.walk(self.tree):
             if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) or id(n) in seen:
@@ -226,7 +254,7 @@ class Module:
                     break
 
     def _decorated(self, s):
-        return any(self._deco(d)[0] in ("verify", "spec", "proof", "trusted") for d in s.decorator_list)
+        return any(self._deco(d)[0] in ("verify", "spec", "proof", "trusted", "rule") for d in s.decorator_list)
 
     def _module_value(self, v):
         if isinstance(v, ast.Call) and isinstance(v.func, ast.Name):
@@ -249,6 +277,17 @@ class Module:
             return isinstance(b, (Alias, VarT)) or v.id in ("int", "bool", "str") or not isinstance(b, Const)
         return False
 
+    def _library(self, name):
+        """The contracts for a module of the standard library, or None."""
+        if name not in LIBRARY or self.path.parent.joinpath(name + ".py").exists() and self.path.parent.name != "contracts":
+            return None
+        path = Path(__file__).parent / "contracts" / f"{name}.py"
+        if path == self.path:
+            return None
+        if path not in self.cache:
+            self.cache[path] = Module(path, f"pyverus.contracts.{name}", self.classes, self.loading, self.cache)
+        return self.cache[path]
+
     def _import_from(self, s):
         mod = s.module or ""
         if mod == "__future__":
@@ -260,7 +299,8 @@ class Module:
             return
         known = {
             "dataclasses": {"dataclass", "field"}, "copy": {"deepcopy"},
-            "typing": {"Optional", "Union", "List", "Dict", "Set", "Tuple", "TypeVar"},
+            "typing": {"Optional", "Union", "List", "Dict", "Set", "Tuple", "TypeVar", *ABSTRACT},
+            "collections.abc": set(ABSTRACT), "collections": {"deque", "Counter"},
         }  # fmt: skip
         if mod in known and not s.level:
             for n, as_ in names:
@@ -269,6 +309,10 @@ class Module:
         if mod == "pyverus.inputs" and not s.level:
             for _, as_ in names:
                 self._bind(as_, Opaque("it only describes inputs for `pyverus test`"))
+            return
+        if not s.level and (lib := self._library(mod)):
+            for n, as_ in names:
+                self._bind(as_, lib.scope.get(n) if isinstance(lib.scope.get(n), FuncInfo) else Opaque(f"pyverus has no contract for {mod}.{n}; wrap it in a @tested or @trusted function"))
             return
         path = None
         if not s.level and mod.split(".")[0] == "pyverus":
@@ -304,17 +348,25 @@ class Module:
         return (b.name if isinstance(b, Builtin) else None), kw
 
     def _function(self, s, cls=None):
-        decos = [self._deco(d) for d in s.decorator_list]
+        marks, wrap = list(s.decorator_list), None
+        if cls and marks and isinstance(marks[0], ast.Name) and marks[0].id in ("property", "staticmethod") and marks[0].id not in self.scope:
+            wrap = marks.pop(0).id
+        decos = [self._deco(d) for d in marks]
         names = [n for n, _ in decos]
         if "tested" in names:
             self.tested.append(f"{cls.name}.{s.name}" if cls else s.name)
             if len(decos) != 1 or cls or s.args.vararg or s.args.kwarg or s.name in DSL:
                 return Opaque("this @tested function has a form that verified code cannot call")
-        if not any(n in ("verify", "spec", "proof", "trusted", "tested") for n in names):
+        if not any(n in ("verify", "spec", "proof", "trusted", "tested", "rule") for n in names):
             return Opaque("it is not verified; decorate it with @verify, or with @tested or @trusted plus a contract")
         if len(decos) != 1:
-            raise Unsupported(s, "a verified function must have exactly one decorator")
+            late = next((d.id for d in marks if isinstance(d, ast.Name) and d.id in ("property", "staticmethod")), None)
+            raise Unsupported(s, f"write @{late} first, above the pyverus decorator" if late and cls and not wrap else "a verified function must have exactly one decorator")
         name, kw = decos[0]
+        if name == "rule" and (not cls or wrap or len(s.args.args) != 1 or s.args.kwonlyargs or s.args.posonlyargs):
+            raise Unsupported(s, "@rule is for methods with no parameters besides self")
+        if s.name.startswith("__") and (wrap or name not in ("verify", "trusted")):
+            raise Unsupported(s, f"{s.name} can only be @verify or @trusted")
         if cls and name == "proof":
             raise Unsupported(s, "write lemmas as module-level functions, not methods")
         if s.name in DSL:
@@ -324,12 +376,13 @@ class Module:
         if s.args.vararg or s.args.kwarg:
             raise Unsupported(s, "*args and **kwargs are not supported")
         for t in getattr(s, "type_params", []):
-            if not isinstance(t, ast.TypeVar) or t.bound:
+            if not isinstance(t, ast.TypeVar) or t.bound and not (isinstance(t.bound, ast.Name) and self.scope.get(t.bound.id) == Builtin("py:Hashable")):
                 raise Unsupported(s, "only plain type parameters such as [T] are supported")
         f = FuncInfo(
             f"{cls.name}.{s.name}" if cls else s.name, s, self,
-            {"verify": "exec", "trusted": "exec", "tested": "exec"}.get(name, name),
+            {"verify": "exec", "trusted": "exec", "tested": "exec", "rule": "spec"}.get(name, name),
             trusted=name in ("trusted", "tested"), tested=name == "tested", partial=bool(kw.get("partial")), cls=cls,
+            prop=wrap == "property", static=wrap == "staticmethod", rule=name == "rule",
         )  # fmt: skip
         self.functions.append(f)
         return f
@@ -343,6 +396,8 @@ class Module:
                 name = f"{self.name}:{s.name}"
                 return Exc(name, base.ancestors | {name})
         names = [self._deco(d) for d in s.decorator_list]
+        if not names:
+            return self._plain_class(s)
         if len(names) != 1 or names[0][0] != "py:dataclass":
             return Opaque("only classes decorated with @dataclass are supported")
         kw = names[0][1]
@@ -355,13 +410,83 @@ class Module:
         c = ClassInfo(s.name, s, self, bool(kw.get("frozen")))
         for b in s.body:
             if isinstance(b, ast.FunctionDef):
-                if b.name.startswith("__") and b.name not in ("__repr__", "__str__"):
+                if b.name.startswith("__") and b.name not in PLAIN_DUNDER[1:]:
                     return Opaque(f"it defines {b.name}, which changes how Python treats its objects")
                 c.methods[b.name] = self._function(b, c)
             elif not (isinstance(b, ast.AnnAssign) and isinstance(b.target, ast.Name) or is_docstring(b) or isinstance(b, ast.Pass)):
                 return Opaque("a class body may only contain annotated fields and methods")
         self.classes[s.name] = c
         return c
+
+    def _plain_class(self, s):
+        """A class with an __init__ of its own, instead of a dataclass."""
+        if s.keywords or getattr(s, "type_params", None) or any(not (isinstance(b, ast.Name) and b.id == "object") for b in s.bases):
+            return Opaque("inheritance and generic classes are not supported; use a union such as `A | B`")
+        init = next((b for b in s.body if isinstance(b, ast.FunctionDef) and b.name == "__init__"), None)
+        if init is None:
+            return Opaque("it needs an __init__ with @verify, or has to be a @dataclass")
+        if s.name in self.classes:
+            raise Unsupported(s, f"another verified class is already called {s.name}")
+        c = ClassInfo(s.name, s, self, False, plain=True)
+        for b in s.body:
+            if isinstance(b, ast.FunctionDef):
+                if b.name.startswith("__") and b.name not in PLAIN_DUNDER:
+                    return Opaque(f"it defines {b.name}, which pyverus does not support")
+                if b.name in c.methods:
+                    return Opaque(f"it defines {b.name} twice")
+            elif isinstance(b, ast.AnnAssign) and isinstance(b.target, ast.Name) and b.value is None or is_docstring(b) or isinstance(b, ast.Pass):
+                continue
+            else:
+                return Opaque("the body of a class may only contain methods and annotations such as `n: int`; set values in __init__")
+            c.methods[b.name] = None
+        for b in s.body:
+            if isinstance(b, ast.FunctionDef):
+                c.methods[b.name] = self._function(b, c)
+        if not isinstance(c.methods["__init__"], FuncInfo):
+            return Opaque("its __init__ is not verified; add @verify to it")
+        self.classes[s.name] = c
+        return c
+
+    def _init_fields(self, c):
+        """The fields of an ordinary class: annotated in the class, or set by `self.x = ...` in __init__."""
+        init = c.node.body[[getattr(b, "name", "") for b in c.node.body].index("__init__")]
+        params = init.args.posonlyargs + init.args.args + init.args.kwonlyargs
+        me, notes = params[0].arg if params else "", {p.arg: p.annotation for p in params[1:]}
+        have = {n for n, _ in c.fields}
+        for s in init.body:
+            t = s.targets[0] if isinstance(s, ast.Assign) and len(s.targets) == 1 else s.target if isinstance(s, ast.AnnAssign) and s.value else None
+            if not (isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == me) or t.attr in have:
+                continue
+            if isinstance(s, ast.AnnAssign):
+                ty = self.type_of(s.annotation)
+            elif isinstance(s.value, ast.Name) and notes.get(s.value.id) is not None:
+                ty = self.type_of(notes[s.value.id])
+            elif isinstance(s.value, ast.Constant) and type(s.value.value) in (int, bool, str):
+                ty = Prim(type(s.value.value).__name__)
+            else:
+                raise Unsupported(s, f"the type of the field `{t.attr}` is not clear; write `self.{t.attr}: <type> = ...`")
+            have.add(t.attr)
+            c.fields.append((t.attr, ty))
+
+    def _check_init(self, f):
+        """No field may be used before it is set, and all have to be set. To keep this simple they
+        are set by statements at the top level of __init__."""
+        me, left = f.params[0][0], [n for n, _ in f.cls.fields]
+        for s in f.body:
+            direct = s.targets if isinstance(s, ast.Assign) else [s.target] if isinstance(s, ast.AnnAssign) and s.value else []
+            sets = [t for t in direct if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == me]
+            fine = {id(t.value) for t in sets}
+            for n in ast.walk(s):
+                if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == me and n.attr not in left and n.attr in dict(f.cls.fields):
+                    fine.add(id(n.value))
+            for n in ast.walk(s):
+                if isinstance(n, ast.Return):
+                    raise Unsupported(n, "`return` in __init__ is not supported")
+                if left and isinstance(n, ast.Name) and n.id == me and id(n) not in fine:
+                    raise Unsupported(n, f"`{me}` is used here before all its fields are set; still missing: {', '.join(left)}")
+            left = [x for x in left if x not in {t.attr for t in sets}]
+        if left and not f.trusted:
+            raise Unsupported(f.node, f"__init__ does not set {', '.join(f'self.{x}' for x in left)} (a field has to be set outside if, for, while and try)")
 
     # -- pass 2: types and contracts
     def _resolve(self):
@@ -376,6 +501,18 @@ class Module:
                     except Unsupported as e:
                         self.errors.append(e)
                         self.scope[c.name] = Opaque("its definition has an error")
+            if c.plain:
+                try:
+                    self._init_fields(c)
+                except Unsupported as e:
+                    self.errors.append(e)
+                    self.scope[c.name] = Opaque("its definition has an error")
+            taken = {n for n, _ in c.fields} & set(c.methods)
+            hidden = [n for n in (*(n for n, _ in c.fields), *c.methods) if n.startswith("__") and not n.endswith("__")]
+            if taken or hidden:
+                why = f"`{min(taken)}` is both a field and a method" if taken else f"Python renames `{hidden[0]}`, because it starts with two underscores; use one"
+                self.errors.append(Unsupported(c.node, why))
+                self.scope[c.name] = Opaque("its definition has an error")
         for c in mine:
             for n, t in c.fields:
                 self._try(lambda: self.check_type(t, c.node))
@@ -404,7 +541,7 @@ class Module:
         params = a.posonlyargs + a.args + a.kwonlyargs
         own = {t.name for t in getattr(f.node, "type_params", [])}
         for i, p in enumerate(params):
-            if f.cls and i == 0:
+            if f.cls and i == 0 and not f.static:
                 t = ClassT(f.cls.name)
             elif p.annotation is None:
                 raise Unsupported(p, f"parameter `{p.arg}` of {f.name} needs a type annotation")
@@ -412,7 +549,7 @@ class Module:
                 t = self.type_of(p.annotation, own)
                 self.check_type(t, p)
             f.params.append((p.arg, t))
-        if f.cls and not params:
+        if f.cls and not params and not f.static:
             raise Unsupported(f.node, "a method needs a `self` parameter")
         if f.node.returns is not None:
             f.ret = self.type_of(f.node.returns, own)
@@ -461,6 +598,16 @@ class Module:
                         raise Unsupported(x, f"`{x.id}` has an immutable type, so it cannot be modified")
                     f.modifies.append(x.id)
         f.body = body
+        if f.prop and (len(params) != 1 or f.modifies):
+            raise Unsupported(f.node, "a @property has no parameters and cannot modify anything")
+        if f.rule and f.ret != BOOL:
+            raise Unsupported(f.node, "a @rule has to return bool")
+        if f.init:
+            if f.ret != NONE:
+                raise Unsupported(f.node, "__init__ returns None")
+            if f.params[0][0] not in f.modifies:
+                f.modifies.insert(0, f.params[0][0])
+            self._check_init(f)
         for n in ast.walk(ast.Module(body, [])):
             kind, call = ghost_call(n, {"requires", "ensures", "modifies", "raises"}, self.scope)
             if kind:
@@ -509,6 +656,15 @@ class Module:
                     return SetT(rec(args[0]))
                 if head in ("dict", "Dict") and len(args) == 2:
                     return DictT(rec(args[0]), rec(args[1]))
+                # Read as list and dict: code that is verified never passes anything else.
+                if head in ("Sequence", "Iterable", "Collection") and len(args) == 1:
+                    return ListT(rec(args[0]))
+                if head == "Mapping" and len(args) == 2:
+                    return DictT(rec(args[0]), rec(args[1]))
+                if head == "deque" and len(args) == 1:
+                    return DequeT(rec(args[0]))
+                if head == "Counter" and len(args) == 1:
+                    return CounterT(rec(args[0]))
                 if head in ("tuple", "Tuple"):
                     if any(isinstance(x, ast.Constant) and x.value is Ellipsis for x in args):
                         raise Unsupported(a, "variable-length tuples are not supported; use a list")
@@ -522,7 +678,7 @@ class Module:
         raise Unsupported(a, f"unsupported type `{ast.unparse(a)}`")
 
     def is_mutable(self, ty, seen=frozenset()):
-        if isinstance(ty, (ListT, SetT, DictT)):
+        if isinstance(ty, (ListT, SetT, DictT, DequeT, CounterT)):
             return True
         if isinstance(ty, TupleT):
             return any(self.is_mutable(t, seen) for t in ty.elems)
@@ -535,12 +691,12 @@ class Module:
 
     def check_type(self, ty, node):
         """Set elements and dict keys must be immutable, which here implies hashable."""
-        for key, inner in [(ty.elem, [])] if isinstance(ty, SetT) else [(ty.key, [ty.val])] if isinstance(ty, DictT) else []:
+        for key, inner in [(ty.elem, [])] if isinstance(ty, (SetT, CounterT)) else [(ty.key, [ty.val])] if isinstance(ty, DictT) else []:
             if self.is_mutable(key):
                 raise Unsupported(node, f"{key} is mutable, so it cannot be hashed (in {ty})")
             for t in (key, *inner):
                 self.check_type(t, node)
-        for t in ty.elems if isinstance(ty, TupleT) else ty.members if isinstance(ty, UnionT) else (ty.elem,) if isinstance(ty, ListT) else ():
+        for t in ty.elems if isinstance(ty, TupleT) else ty.members if isinstance(ty, UnionT) else (ty.elem,) if isinstance(ty, (ListT, DequeT)) else ():
             self.check_type(t, node)
 
     # -- pass 3: recursion
@@ -557,6 +713,12 @@ class Module:
             for n in ast.walk(f.node):
                 if isinstance(n, ast.Name) and isinstance(self.scope.get(n.id), FuncInfo):
                     out.add(self.scope[n.id].key)
+                elif isinstance(n, ast.Name) and isinstance(self.scope.get(n.id), ClassInfo):
+                    out.update(g.key for g in by_method.get("__init__", []) if g.cls is self.scope[n.id])
+                elif isinstance(n, ast.Name) and n.id == "len":
+                    out.update(g.key for g in by_method.get("__len__", []))
+                elif isinstance(n, (ast.In, ast.NotIn)):
+                    out.update(g.key for g in by_method.get("__contains__", []))
                 elif isinstance(n, ast.Attribute):
                     out.update(g.key for g in by_method.get(n.attr, []))
 

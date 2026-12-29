@@ -1,6 +1,7 @@
 """Every axiom of the logical theory is a trusted statement about Python values.
 Here each one is evaluated on random *real* values, so a wrong axiom shows up as False."""
 import random
+from collections import Counter
 
 import pytest
 import z3
@@ -24,7 +25,7 @@ class Model:
         if name == "Int":
             return r.choice(INTS)
         if name == "str":
-            return tuple(r.choice([97, 98]) for _ in range(r.randint(0, 5)))
+            return tuple(r.choice([97, 98, 97, 98, 32, 49]) for _ in range(r.randint(0, 5)))
         if name == "list[int]":
             return tuple(elem() for _ in range(r.randint(0, 5)))
         if name == "list[list[int]]":
@@ -70,6 +71,8 @@ class Model:
                 return i
             return order[i] if op.startswith("sortsrc") else order.index(i)
         junk = lambda: self.unspecified((name, *a), ret)
+        if op.startswith("str_"):
+            return string_method(op[4:].split("!")[0].rstrip("0123456789"), a, junk)
         at = lambda s, i: s[i] if 0 <= i < len(s) else junk()
         d = lambda m: dict(m)
         return {
@@ -89,6 +92,7 @@ class Model:
             "dlen": lambda: len(a[0]), "dhas": lambda: a[1] in d(a[0]), "dget": lambda: d(a[0])[a[1]] if a[1] in d(a[0]) else junk(),
             "dempty": lambda: frozenset(), "dupd": lambda: frozenset({**d(a[0]), a[1]: a[2]}.items()),
             "drem": lambda: frozenset((k, v) for k, v in a[0] if k != a[1]), "dkeys": lambda: frozenset(d(a[0])),
+            "rev": lambda: a[0][::-1], "counter": lambda: frozenset(Counter(a[0]).items()), "dmerge": lambda: frozenset({**d(a[0]), **d(a[1])}.items()),
             "slen": lambda: len(a[0]), "shas": lambda: a[1] in a[0], "sempty": lambda: frozenset(),
             "sadd": lambda: a[0] | {a[1]}, "srem": lambda: a[0] - {a[1]}, "sunion": lambda: a[0] | a[1],
             "sinter": lambda: a[0] & a[1], "sdiff": lambda: a[0] - a[1], "ssub": lambda: a[0] <= a[1],
@@ -96,6 +100,20 @@ class Model:
 
     def same_len(self, name, a):
         return a[0]
+
+
+def string_method(name, a, junk):
+    """The real method. Strings are tuples of character codes here."""
+    text = lambda v: "".join(map(chr, v)) if isinstance(v, tuple) else v
+    code = lambda v: tuple(map(ord, v)) if isinstance(v, str) else tuple(map(code, v)) if isinstance(v, list) else v
+    args = [[text(x) for x in v] if name == "join" and i else text(v) for i, v in enumerate(a)]
+    try:
+        if name in ("int", "isint"):
+            r = int(args[0])
+            return True if name == "isint" else r
+        return code(getattr(args[0], name)(*args[1:]))
+    except ValueError:
+        return False if name == "isint" else junk()
 
 
 def shuffled(s, order):
@@ -176,6 +194,14 @@ def theory():
     keys = Verifier.keys_of(SimpleNamespace(w=w), V(d, ty))
     for what in ("items", "values"):
         w.dict_list(ty, d, keys, z3.IntVal(0), what)
+    w.reverse(ListT(INT)), w.reverse(STR), w.counter_of(INT), w.merged(ty)
+    a, b, l = z3.Const("a", w.sort(STR)), z3.Const("b", w.sort(STR)), z3.Const("l", w.sort(ListT(STR)))
+    consts = {STR: [b, z3.Const("c", w.sort(STR))], ListT(STR): [l]}
+    for name, (want, _) in Verifier.STR_METHODS.items():
+        w.str_method(name, a, *[consts[t][i] for i, t in enumerate(want)])
+        if name in ("strip", "lstrip", "rstrip", "split"):
+            w.str_method(name, a)
+    w.str_method("int", a), w.str_method("isint", a)
     return w.axioms
 
 

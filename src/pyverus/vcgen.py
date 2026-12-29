@@ -294,10 +294,62 @@ class Verifier:
             if exc.under(e):
                 with self.scope(self.fn.module, self.entry, None, self.tmap, self.own, True):
                     conds.append(self.cond(c))
+        for p in self.fn.modifies:
+            if not self.fn.init:  # an object whose __init__ failed is never seen by anyone
+                self.keep_rules(p, self.st.env[p].v, node)
         self.oblige(z3.Or(*conds) if conds else FALSE,
                     f"{exc.short} may be raised here, outside the condition declared with raises(...)" if conds
                     else f"{exc.short} may be raised here; prove this is unreachable, catch it, or declare raises({exc.short}, condition)", node)
         self.st.alive = False
+
+    # ------------------------------------------------------------ rules of classes
+    def ruled(self, ty, seen=()):
+        """Does a value of this type contain an object with a @rule?"""
+        if isinstance(ty, ClassT):
+            c = self.w.classes[ty.name]
+            return bool(c.rules) or ty not in seen and any(self.ruled(t, (*seen, ty)) for _, t in c.fields)
+        parts = ty.elems if isinstance(ty, TupleT) else ty.members if isinstance(ty, UnionT) else (ty.key, ty.val) if isinstance(ty, DictT) else (ty.elem,) if isinstance(ty, (ListT, SetT, DequeT, CounterT)) else ()
+        return any(self.ruled(t, seen) for t in parts)
+
+    def rules(self, ty, x, seen=()):
+        """The @rule conditions of all objects inside the term x."""
+        w = self.w
+        if not self.ruled(ty):
+            return TRUE
+        if isinstance(ty, ClassT):
+            c = w.classes[ty.name]
+            if ty in seen:
+                self.err(self.fn.node, f"{ty} contains itself, and @rule does not support that")
+            own = [self.spec_app(m, [x], {}, set()) for m in c.rules]
+            return And(*own, *[self.rules(t, w.field(ty, x, i), (*seen, ty)) for i, (_, t) in enumerate(c.fields)])
+        if isinstance(ty, TupleT):
+            return And(*[self.rules(t, w.field(ty, x, i), seen) for i, t in enumerate(ty.elems)])
+        if isinstance(ty, UnionT):
+            return And(*[Implies(w.is_member(ty, x, m), self.rules(m, w.project(ty, x, m), seen)) for m in ty.members])
+        t = w.th(ty)
+        if isinstance(ty, (ListT, DequeT)):
+            i = self.raw("i", INT)
+            return z3.ForAll([i], Implies(z3.And(0 <= i, i < t.len(x)), self.rules(ty.elem, t.idx(x, i), seen)), patterns=[t.idx(x, i)])
+        k = self.raw("k", ty.key if isinstance(ty, (DictT, CounterT)) else ty.elem)
+        inner = [self.rules(k_ty, k, seen) for k_ty in [ty.key if isinstance(ty, (DictT, CounterT)) else ty.elem]]
+        if isinstance(ty, DictT):
+            inner.append(self.rules(ty.val, t.get(x, k), seen))
+            return z3.ForAll([k], Implies(t.has(x, k), And(*inner)), patterns=[t.has(x, k), t.get(x, k)])
+        return z3.ForAll([k], Implies(t.has(x, k), And(*inner)), patterns=[t.has(x, k)])
+
+    def know_rules(self, name, v, ty=None):
+        """Assume the rules for a value that comes from outside."""
+        if self.ruled(ty or v.ty):
+            with self.in_ghost():
+                self.assume(self.rules(ty or v.ty, v.term))
+            self.note(f"@rule of {ty or v.ty} for", ast.copy_location(ast.Name(name, ast.Load()), self.fn.node))
+
+    def keep_rules(self, name, v, node, what=None):
+        """Prove them for a value that goes to someone else."""
+        if self.ruled(v.ty):
+            with self.in_ghost():
+                g = self.rules(v.ty, v.term)
+            self.oblige(g, what or f"the @rule of {v.ty} may not hold for {name} here", node)
 
     def st_Try(self, s):
         if self.ghost:
@@ -382,7 +434,7 @@ class Verifier:
 
     def ssa(self, term, ty, name):
         """Give compound container terms a name; this keeps quantifier triggers small."""
-        if self.binders or not isinstance(ty, (ListT, SetT, DictT)) or z3.is_const(term):
+        if self.binders or not isinstance(ty, (ListT, SetT, DictT, DequeT, CounterT)) or z3.is_const(term):
             return term
         c = self.w.fresh(name, ty)
         self.assume(c == term)
@@ -511,9 +563,11 @@ class Verifier:
             return v.term != 0
         if v.ty == NONE or v.term is None:
             return FALSE
-        if v.ty == STR or isinstance(v.ty, (ListT, SetT, DictT)):
+        if v.ty == STR or isinstance(v.ty, (ListT, SetT, DictT, DequeT, CounterT)):
             return w.th(v.ty).len(v.term) != 0
         if isinstance(v.ty, ClassT):
+            if "__len__" in w.classes[v.ty.name].methods:
+                self.err(node, f"{v.ty} has a __len__, so Python uses that to decide; write len(...) > 0")
             return TRUE
         if isinstance(v.ty, TupleT):
             return z3.BoolVal(bool(v.ty.elems))
@@ -532,6 +586,14 @@ class Verifier:
         return self.coerce(self.ev(node, ty), ty, node)
 
     def cond(self, node):
+        if isinstance(node, ast.BoolOp):  # only the truth of the operands matters here, not their type
+            out, known = [], []
+            for x in node.values:
+                with self.under(*known):
+                    c = self.cond(x)
+                out.append(c)
+                known.append(c if isinstance(node.op, ast.And) else z3.Not(c))
+            return z3.And(*out) if isinstance(node.op, ast.And) else z3.Or(*out)
         return self.truth(self.ev(node), node)
 
     def in_ghost(self):
@@ -793,6 +855,7 @@ class Verifier:
                     return TRUE
                 return w.is_member(o.ty, o.term, NONE) if isinstance(o.ty, UnionT) and NONE in o.ty.members else FALSE
             ty = self.join_types(a.ty, b.ty, n)
+            self.comparable(ty, n)
             return w.eq(ty, self.coerce(a, ty, n).term, self.coerce(b, ty, n).term)
         if isinstance(a.ty, SetT) and a.ty == b.ty:
             x, y, t = a.term, b.term, w.th(a.ty)
@@ -810,8 +873,34 @@ class Verifier:
         x, y = self.coerce(a, INT, n).term, self.coerce(b, INT, n).term
         return {ast.Lt: x < y, ast.LtE: x <= y, ast.Gt: x > y, ast.GtE: x >= y}[type(op)]
 
+    def comparable(self, ty, node, seen=()):
+        """Is Python's == on this type the same as being equal in logic?"""
+        if isinstance(ty, CounterT):
+            self.err(node, "Counter objects cannot be compared here (Python ignores counts of zero); compare the counts you need")
+        if isinstance(ty, ClassT) and ty not in seen:
+            c = self.w.classes[ty.name]
+            if c.plain and not self.ghost:
+                self.err(node, f"== on {ty} objects asks whether they are the same object, because {ty} is not a dataclass; compare their fields")
+            for _, t in c.fields:
+                self.comparable(t, node, (*seen, ty))
+        for t in ty.elems if isinstance(ty, TupleT) else ty.members if isinstance(ty, UnionT) else (ty.key, ty.val) if isinstance(ty, DictT) else (ty.elem,) if isinstance(ty, (ListT, SetT, DequeT)) else ():
+            self.comparable(t, node, seen)
+
     def contains(self, x, cnode, n):
         w = self.w
+        if isinstance(cnode, ast.Call) and isinstance(cnode.func, ast.Attribute) and cnode.func.attr in ("keys", "values", "items") and not cnode.args:
+            d = self.unwrap(self.ev(cnode.func.value), cnode, (DictT, CounterT))
+            if isinstance(d.ty, (DictT, CounterT)):
+                t, view = w.th(d.ty), cnode.func.attr
+                if view == "keys":
+                    return t.has(d.term, self.coerce(x, d.ty.key, n).term)
+                self.comparable(d.ty.val, n)
+                if view == "items":
+                    p = self.coerce(x, TupleT((d.ty.key, d.ty.val)), n)
+                    k = w.field(p.ty, p.term, 0)
+                    return z3.And(t.has(d.term, k), w.eq(d.ty.val, t.get(d.term, k), w.field(p.ty, p.term, 1)))
+                k, val = self.raw("k", d.ty.key), self.coerce(x, d.ty.val, n).term
+                return quantify(False, [k], z3.And(t.has(d.term, k), w.eq(d.ty.val, t.get(d.term, k), val)), [t.has(d.term, k), t.get(d.term, k)])
         if self.is_builtin_call(cnode, "py:range"):
             it = self.iterate(cnode)
             if not it.is_range:
@@ -821,6 +910,14 @@ class Verifier:
         c = self.ev(cnode)
         if c.term is None:
             return FALSE
+        if isinstance(c.ty, ClassT):
+            m = w.classes[c.ty.name].methods.get("__contains__")
+            if not isinstance(m, FuncInfo):
+                self.err(n, f"`in` needs a method __contains__ with @verify in {c.ty}")
+            if m.ret != BOOL or len(m.params) != 2:
+                self.err(n, "__contains__ has to take one argument and return bool")
+            call = ast.copy_location(ast.Call(ast.copy_location(ast.Attribute(cnode, "__contains__", ast.Load()), n), [n.left], []), n)
+            return self.user_call(m, c, call, None).term
         if c.ty == STR:
             s, t, sub = c.term, w.th(STR), self.coerce(x, STR, n).term
             ch = w.as_char(sub)
@@ -831,8 +928,9 @@ class Verifier:
             return quantify(False, [k], z3.And(0 <= k, k + m <= t.len(s), t.ext_eq(t.slice(s, k, k + m), sub)), [t.slice(s, k, k + m)])
         if isinstance(c.ty, TupleT):
             return z3.Or(*[self.compare(ast.Eq(), x, self._step(c, ("field", i)), n) for i in range(len(c.ty.elems))])
-        if isinstance(c.ty, (ListT, SetT, DictT)):
+        if isinstance(c.ty, (ListT, SetT, DictT, DequeT, CounterT)):
             kt = c.ty.key if isinstance(c.ty, DictT) else c.ty.elem
+            self.comparable(kt, n)
             return w.th(c.ty).has(c.term, self.coerce(x, kt, n).term)
         self.err(n, f"`in` is not supported for {c.ty}")
 
@@ -852,8 +950,17 @@ class Verifier:
         self.fails("IndexError", bad, z3.And(0 <= i, i < ln), msg, at)
 
     def ev_Subscript(self, n, want):
-        v = self.unwrap(self.ev(n.value), n, (ListT, DictT, TupleT, Prim))
+        v = self.unwrap(self.ev(n.value), n, (ListT, DictT, DequeT, CounterT, TupleT, Prim))
         w = self.w
+        if isinstance(v.ty, CounterT):
+            t, k = w.th(v.ty), self.ev_as(n.slice, v.ty.elem).term
+            return V(z3.If(t.has(v.term, k), t.get(v.term, k), num(0)), INT)
+        if isinstance(v.ty, DequeT):
+            if isinstance(n.slice, ast.Slice):
+                self.err(n, "a deque has no slices; use list(...) first")
+            i = self.index(v, n.slice)
+            self.in_range(i, w.th(v.ty).len(v.term), n.slice, "index may be out of range (pyverus requires 0 <= index < len)", n)
+            return self._step(v, ("idx", i))
         if isinstance(v.ty, TupleT):
             i = int_literal(n.slice)
             if i is None or not -len(v.ty.elems) <= i < len(v.ty.elems):
@@ -870,10 +977,12 @@ class Verifier:
         ln = t.len(v.term)
         if isinstance(n.slice, ast.Slice):
             s = n.slice
-            if s.step is not None:
-                self.err(n, "slices with a step are not supported")
+            if s.step is not None and (int_literal(s.step) != -1 or s.lower or s.upper):
+                self.err(n, "slices with a step are not supported, except [::-1]")
             if v.ty != STR and self.mutable(v.ty.elem) and not self.ghost:
                 self.err(n, f"slicing a list of mutable {v.ty.elem} would create aliases of the elements")
+            if s.step is not None:
+                return V(w.reverse(v.ty)(v.term), v.ty)
             lo = num(0) if s.lower is None else self.index(v, s.lower)
             hi = ln if s.upper is None else self.index(v, s.upper)
             for bound, term in ((s.lower, lo), (s.upper, hi)):
@@ -917,6 +1026,12 @@ class Verifier:
                     self.err(n, "narrow the union with match before using a mutable field")
                 return V(r, ty)
             v = self.coerce(v, ms[0], n)
+        if isinstance(v.ty, ClassT) and idx(v.ty) is None:
+            m = cls[v.ty.name].methods.get(n.attr)
+            if isinstance(m, FuncInfo) and m.prop:
+                return self.user_call(m, v, ast.copy_location(ast.Call(n, [], []), n), want)
+            if m is not None:
+                self.err(n, f"`{n.attr}` is a method of {v.ty}, so it needs parentheses" if isinstance(m, FuncInfo) else f"cannot use {v.ty}.{n.attr}: {m.why}")
         if not isinstance(v.ty, ClassT) or idx(v.ty) is None:
             self.err(n, f"{v.ty} has no field `{n.attr}`")
         return self._step(v, ("field", idx(v.ty)))
@@ -949,12 +1064,57 @@ class Verifier:
     def raw(self, name, ty):
         return self.w.fresh(name, ty)
 
+    def guess_types(self, lam):
+        """Types of the lambda's parameters, as far as their use gives them away: `k in d`, `d[k]`,
+        `xs.count(k)`, `k == "a"`, or an argument of a function. The default is int."""
+        if not isinstance(lam, ast.Lambda):
+            return {}
+        names, found = {a.arg for a in lam.args.args}, {}
+
+        def ty(e):
+            if any(isinstance(x, ast.Name) and x.id in names for x in ast.walk(e)):
+                return None
+            saved = self.st
+            self.st = self.st.fork()
+            try:
+                with self.setting(dry=self.dry + 1, catching=False, ghost=True):
+                    return self.ev(e).ty
+            except Unsupported:
+                return None
+            finally:
+                self.st = saved
+
+        def see(e, t):
+            if isinstance(e, ast.Name) and e.id in names and t is not None and not has_unknown(t):
+                found.setdefault(e.id, t)
+
+        inside = lambda t: t.key if isinstance(t, (DictT, CounterT)) else t.elem if isinstance(t, (ListT, SetT, DequeT)) else STR if t == STR else None
+        for x in ast.walk(lam.body):
+            if isinstance(x, ast.Compare):
+                for a, op, b in zip([x.left, *x.comparators], x.ops, x.comparators):
+                    if isinstance(op, (ast.In, ast.NotIn)):
+                        see(a, inside(ty(b)))
+                    elif isinstance(a, ast.Name) and a.id in names:
+                        see(a, ty(b))
+                    elif isinstance(b, ast.Name) and b.id in names:
+                        see(b, ty(a))
+            elif isinstance(x, ast.Subscript) and isinstance(x.slice, ast.Name):
+                t = ty(x.value)
+                see(x.slice, t.key if isinstance(t, (DictT, CounterT)) else None)
+            elif isinstance(x, ast.Call) and isinstance(x.func, ast.Attribute) and x.func.attr in ("count", "index", "get") and x.args:
+                see(x.args[0], inside(ty(x.func.value)))
+            elif isinstance(x, ast.Call) and isinstance(x.func, ast.Name) and isinstance(self.module.lookup(x.func.id), FuncInfo):
+                for a, (_, t) in zip(x.args, self.module.lookup(x.func.id).params):
+                    see(a, None if has_var(t) else t)
+        return {k: t for k, t in found.items() if t not in (INT, BOOL)}
+
     def quantifier(self, n, is_forall):
         kws = {k.arg: k.value for k in n.keywords}
         trig = kws.pop("triggers", None)
         if len(n.args) != 1:
             self.err(n, "expected exactly one lambda")
-        ps = self.params_of_lambda(n.args[0], {k: self.type_of(t) for k, t in kws.items()})
+        types = {k: self.type_of(t) for k, t in kws.items()}
+        ps = self.params_of_lambda(n.args[0], {**self.guess_types(n.args[0]), **types})
         if set(kws) - {p for p, _ in ps} or not ps:
             self.err(n, "keyword arguments give the types of the lambda's parameters, e.g. forall(lambda k: ..., k=str)")
         vs = [(p, V(self.raw(p, t), t)) for p, t in ps]
@@ -1007,14 +1167,19 @@ class Verifier:
 
         return V(go(gen.generators), BOOL)
 
-    def ev_ListComp(self, n, want):
+    def ev_ListComp(self, n, want, any_order=False):
         g = n.generators[0]
         if len(n.generators) != 1:
             self.err(n, "list comprehensions with several `for` parts are not supported; write a loop with an invariant")
         want = self._want(want, ListT)
         it = self.iterate(g.iter)
         if it.kind != "seq":
-            self.err(n, "sets and dicts have no fixed order, so they cannot feed a list comprehension")
+            if self.ghost and not any_order:
+                self.err(n, "sets and dicts have no fixed order, so this list has no single value in a contract; use sorted(...), or describe the result with all(...)")
+            ks, at = ListT(it.keys.ty.elem), it.at
+            keys = self.w.set_list(ks.elem, it.keys.term, num(0) if self.ghost else self.fresh("order", INT, n))
+            kt = self.w.th(ks)
+            it = It("seq", num(0), kt.len(keys), lambda h: at(kt.idx(keys, h)), lambda h: kt.idx(keys, h), it.root)
         i = self.raw("i", INT)
         h = add(it.h0, i)
         size = it.hn if z3.is_int_value(it.h0) and it.h0.as_long() == 0 else it.hn - it.h0
@@ -1057,7 +1222,7 @@ class Verifier:
     def destructure(self, target, s):
         """Match a loop target against an element structure -> [(name, V)]"""
         if isinstance(target, ast.Name):
-            return [(target.id, self.pack(s))]
+            return [(target.id, self.pack(s, target))]
         if isinstance(target, (ast.Tuple, ast.List)):
             if isinstance(s, V):
                 if not isinstance(s.ty, TupleT):
@@ -1068,12 +1233,16 @@ class Verifier:
             return [x for t, e in zip(target.elts, s) for x in self.destructure(t, e)]
         self.err(target, "unsupported loop target")
 
-    def pack(self, s):
+    def pack(self, s, node):
+        """An element structure as one tuple. It still belongs to the container its mutable parts are in."""
         if isinstance(s, V):
             return s
-        vs = [self.pack(x) for x in s]
+        vs = [self.pack(x, node) for x in s]
         ty = TupleT(tuple(v.ty for v in vs))
-        return V(self.w.make(ty, [v.term for v in vs]), ty)
+        roots = {v.place.root for v in vs if v.place and self.mutable(v.ty)} if not self.ghost else set()
+        if len(roots) > 1:
+            self.err(node, f"this tuple would share mutable values with {' and '.join(f'`{r}`' for r in sorted(roots))}; unpack it, e.g. `for a, b in zip(...)`")
+        return V(self.w.make(ty, [v.term for v in vs]), ty, Place(roots.pop(), (("pack", None),)) if roots else None)
 
     def is_builtin_call(self, n, *names):
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id not in self.locals and n.func.id not in self.st.env:
@@ -1091,8 +1260,12 @@ class Verifier:
             xs = [self.ev_as(a, INT).term for a in n.args]
             lo, hi = (num(0), xs[0]) if len(xs) == 1 else xs[:2]
             step = int_literal(n.args[2]) if len(xs) == 3 else 1
-            if not step:
-                self.err(n, "the step of range() must be a non-zero constant")
+            if step == 0:
+                self.err(n, "the step of range() cannot be zero")
+            if step is None:
+                s = xs[2]
+                self.fails("ValueError", s == 0, s > 0, "the step of range() must be positive here (a negative step has to be a constant)", n)
+                return It("seq", num(0), z3.If(z3.And(hi > lo, s > 0), (hi - lo + s - 1) / s, num(0)), lambda h: V(add(lo, h * s), INT))
             if step == 1:
                 return It("seq", lo, z3.If(hi > lo, hi, lo), lambda h: V(h, INT), is_range=True)
             s = abs(step)
@@ -1125,7 +1298,7 @@ class Verifier:
         method = None
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("items", "keys", "values") and not n.args:
             v = self.ev(n.func.value)
-            if isinstance(v.ty, DictT):
+            if isinstance(v.ty, (DictT, CounterT)):
                 method = n.func.attr
             else:
                 v = self.ev(n)
@@ -1137,12 +1310,12 @@ class Verifier:
         if v.ty == STR:
             t = w.th(STR)
             return It("seq", num(0), t.len(v.term), lambda h: V(w.char(t.idx(v.term, h)), STR), lambda h: t.idx(v.term, h))
-        if isinstance(v.ty, ListT):
+        if isinstance(v.ty, (ListT, DequeT)):
             t = w.th(v.ty)
             return It("seq", num(0), t.len(v.term), lambda h: self._step(v, ("idx", h)), lambda h: t.idx(v.term, h), root)
         if isinstance(v.ty, SetT):
             return It("set", at=lambda x: V(x, v.ty.elem), root=root, keys=v)
-        if isinstance(v.ty, DictT):
+        if isinstance(v.ty, (DictT, CounterT)):
             keys = V(self.keys_of(v), SetT(v.ty.key))
             val = lambda x: self._step(v, ("key", x))
             at = {"items": lambda x: [V(x, v.ty.key), val(x)], "values": val}.get(method, lambda x: V(x, v.ty.key))
@@ -1238,6 +1411,11 @@ class Verifier:
         return got
 
     def construct(self, c, n):
+        ty = ClassT(c.name)
+        if c.plain:
+            if self.ghost:
+                self.err(n, f"{c.name}(...) runs code, so it cannot be used in specifications or proofs")
+            return self.user_call(c.methods["__init__"], V(self.fresh(c.name.lower(), ty, n), ty), n, None)
         args = self.match_args(c.fields, c.defaults, n)
         tys = dict(c.fields)
         vs = {p: self.ev_as(a, tys[p]) for p, a in args.items()}
@@ -1245,7 +1423,6 @@ class Verifier:
         for p, d in c.defaults.items():
             if p not in vs:
                 vs[p] = self.default(c, p, d, tys[p]).term
-        ty = ClassT(c.name)
         return V(self.w.make(ty, [vs[p] for p, _ in c.fields]), ty)
 
     def default(self, c, p, d, ty):
@@ -1278,7 +1455,7 @@ class Verifier:
             for x in a.members:
                 if type(x) is type(p):
                     self.unify(p, x, m, node)
-        elif isinstance(p, (ListT, SetT)) and type(a) is type(p):
+        elif isinstance(p, (ListT, SetT, DequeT, CounterT)) and type(a) is type(p):
             self.unify(p.elem, a.elem, m, node)
         elif isinstance(p, DictT) and isinstance(a, DictT):
             self.unify(p.key, a.key, m, node)
@@ -1298,11 +1475,13 @@ class Verifier:
             self.err(n, f"a @proof function cannot be called inside a contract, quantifier or @spec function")
         if f.partial and not self.fn.partial:
             self.err(n, f"`{f.name}` is @verify(partial=True) and may run forever, so its callers must be partial too")
+        if f.static:
+            recv = None
         nodes = self.match_args(f.params, f.defaults, n, 1 if recv else 0)
         ptys = dict(f.params)
         args = {f.params[0][0]: recv} if recv else {}
         if recv:
-            nodes = {f.params[0][0]: n.func.value, **nodes}
+            nodes = {f.params[0][0]: n if f.init else n.func.value, **nodes}
         generic = any(has_var(t) for _, t in f.params) or has_var(f.ret)
         for p, a in nodes.items():
             if p not in args:
@@ -1336,8 +1515,8 @@ class Verifier:
             v = args[p]
             if before[p] != v.ty:
                 self.err(nodes.get(p, n), f"`{f.name}` modifies `{p}`, so the argument must have exactly the type {v.ty}, not {before[p]}")
-            if self.allow_mut is not n:
-                self.err(n, f"`{f.name}` modifies its argument, so call it as a statement of its own, or as `x = {f.node.name}(...)`")
+            if self.allow_mut is not n and not f.init:
+                self.err(n, f"`{f.name}` modifies `{ast.unparse(nodes.get(p, n))}`, so call it as a statement of its own, or as `x = {ast.unparse(n.func)}(...)`, and use x")
             for q, u in args.items():
                 if q != p and v.place and u.place and u.place.root == v.place.root and self.mutable(u.ty):
                     self.err(nodes.get(q, n), f"`{f.name}` modifies `{p}`, but this argument refers to the same object")
@@ -1347,6 +1526,13 @@ class Verifier:
             with self.scope(f.module, env, None, tmap, own, True):
                 g = self.cond(c)
             self.oblige(g, f"precondition of {f.name} not satisfied", n, (f.module, c))
+        rules = f.mode == "exec"
+        if f.tested and any(self.ruled(t) for t in (*ptys.values(), f.ret)):
+            self.err(n, "verified code cannot call a @tested function with objects that have a @rule, because `pyverus test` does not check rules")
+        if rules:
+            for p, v in args.items():
+                if not (f.init and p == f.params[0][0]):
+                    self.keep_rules(p, V(v.term, ptys[p]) if not has_var(ptys[p]) else V(v.term, v.ty), n, f"the @rule of {v.ty} may not hold for `{p}` in this call")
         may = []
         for exc, c in f.raises:
             with self.scope(f.module, env, None, tmap, own, True):
@@ -1357,7 +1543,9 @@ class Verifier:
             def effect():
                 for p in f.modifies:
                     if args[p].place:
-                        self.mutate(args[p].place, self.w.fresh(p, args[p].ty), n)
+                        new = V(self.w.fresh(p, args[p].ty), args[p].ty)
+                        self.know_rules(p, new)
+                        self.mutate(args[p].place, new.term, n)
 
             if not self.raising(exc, g, n, certain=False, effect=effect):
                 self.oblige(z3.Not(g), f"this call may raise {exc.short}", n, (f.module, c))
@@ -1374,6 +1562,12 @@ class Verifier:
                 fact = self.clause(c, r)
             self.assume(fact)
             self.note(f"{f.name}, called on line {n.lineno}, ensures", c, n, module=f.module)
+        if rules:
+            for p in f.modifies:
+                self.know_rules(p, post[p].v)
+            self.know_rules("result", r)
+        if f.init:
+            return V(post[f.params[0][0]].v.term, ret_of_init(f))
         for p in f.modifies:
             if args[p].place:
                 self.mutate(args[p].place, post[p].v.term, n)
@@ -1559,12 +1753,22 @@ class Verifier:
         return n.args[0] if k else None
 
     def py_len(self, n, want):
-        v = self.unwrap(self.ev(self.one(n)), n, (ListT, SetT, DictT, Prim))
+        v = self.unwrap(self.ev(self.one(n)), n, (ListT, SetT, DictT, DequeT, CounterT, Prim))
+        if isinstance(v.ty, ClassT):
+            m = self.w.classes[v.ty.name].methods.get("__len__")
+            if not isinstance(m, FuncInfo):
+                self.err(n, f"len() needs a method __len__ with @verify in {v.ty}")
+            if m.ret != INT or len(m.params) != 1:
+                self.err(n, "__len__ has to return int and take no arguments")
+            call = ast.copy_location(ast.Call(ast.copy_location(ast.Attribute(n.args[0], "__len__", ast.Load()), n), [], []), n)
+            r = self.user_call(m, v, call, None)
+            self.fails("ValueError", r.term < 0, r.term >= 0, "__len__ may return a negative number here; promise `r >= 0` in its ensures", n)
+            return r
         if v.term is None:
             return V(num(0), INT)
         if isinstance(v.ty, TupleT):
             return V(num(len(v.ty.elems)), INT)
-        if v.ty != STR and not isinstance(v.ty, (ListT, SetT, DictT)):
+        if v.ty != STR and not isinstance(v.ty, (ListT, SetT, DictT, DequeT, CounterT)):
             self.err(n, f"{v.ty} has no len()")
         return V(self.w.th(v.ty).len(v.term), INT)
 
@@ -1635,24 +1839,40 @@ class Verifier:
             self.err(n, f"sorted() would create a second list that shares the mutable elements of this {v.ty}; use .sort(), or sort a deepcopy")
         return V(self.sorted_list(v, n, order), v.ty)
 
+    def unordered(self, node):
+        if self.is_builtin_call(node, "py:range", "py:enumerate", "py:zip", "py:reversed"):
+            return False
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("items", "keys", "values") and not node.args:
+            node = node.func.value
+        return isinstance(self.ev(node).ty, (SetT, DictT, CounterT))
+
     def as_list(self, node, want, what):
         """The argument of sorted/min/max as a list -> (V, order). For sets and dicts, whose order
         is not known, `order` maps a number to the list in that order, and V is the list for 0."""
         w = self.w
         if isinstance(node, ast.GeneratorExp):
-            return self.ev_ListComp(ast.copy_location(ast.ListComp(node.elt, node.generators), node), want), None
+            v = self.ev_ListComp(ast.copy_location(ast.ListComp(node.elt, node.generators), node), want, any_order=True)
+            if self.ghost and self.unordered(node.generators[0].iter):  # only used if the order does not matter
+                def order(o):
+                    raise AssertionError("not called in contracts")
+
+                order.items = False
+                return v, order
+            return v, None
         if self.is_builtin_call(node, "py:range", "py:reversed", "py:enumerate", "py:zip"):
             return self.py_list(ast.copy_location(ast.Call(node.func, [node], []), node), want), None
         view = None
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("items", "keys", "values") and not node.args and not node.keywords:
-            v = self.unwrap(self.ev(node.func.value), node, (DictT,))
-            if isinstance(v.ty, DictT):
+            v = self.unwrap(self.ev(node.func.value), node, (DictT, CounterT))
+            if isinstance(v.ty, (DictT, CounterT)):
                 view = node.func.attr
             else:
                 v = self.ev(node, want)
         else:
             v = self.ev(node, want)
-        v = self.unwrap(v, node, (ListT, SetT, DictT))
+        v = self.unwrap(v, node, (ListT, SetT, DictT, DequeT, CounterT))
+        if isinstance(v.ty, (DequeT, CounterT)) and v.term is not None:
+            v = V(v.term, v.ty.rep, v.place)
         if isinstance(v.ty, ListT):
             return (self.coerce(v, self._want(want, ListT) or ListT(INT), node) if has_unknown(v.ty) else v), None
         if v.term is None or not isinstance(v.ty, (SetT, DictT)):
@@ -1770,6 +1990,10 @@ class Verifier:
 
     def py_int(self, n, want):
         v = self.ev(self.one(n))
+        if v.ty == STR:
+            ok = self.w.str_method("isint", v.term)
+            self.fails("ValueError", z3.Not(ok), ok, "this text may not be a whole number; catch the ValueError", n)
+            return V(self.w.str_method("int", v.term), INT)
         if v.ty not in (INT, BOOL):
             self.err(n, f"int() of {v.ty} is not supported")
         return self.coerce(V(v.term, v.ty), INT, n)
@@ -1817,7 +2041,7 @@ class Verifier:
         return V(z3.Or(*[w.is_member(v.ty, v.term, m) for m in hit]) if hit else FALSE, BOOL)
 
     def _copyable(self, v, n):
-        parts = (v.ty.elem,) if isinstance(v.ty, (ListT, SetT)) else (v.ty.val,)
+        parts = (v.ty.elem,) if isinstance(v.ty, (ListT, SetT, DequeT, CounterT)) else (v.ty.val,)
         if not self.ghost and any(self.mutable(p) for p in parts):
             self.err(n, f"this copy is shallow, so it would share the mutable elements of {v.ty}; use copy.deepcopy")
 
@@ -1829,11 +2053,29 @@ class Verifier:
             g = ast.comprehension(ast.Name("_x", ast.Store()), a, [], 0)
             c = ast.fix_missing_locations(ast.copy_location(ast.ListComp(ast.copy_location(ast.Name("_x", ast.Load()), n), [g]), n))
             return self.ev_ListComp(c, want)
-        v = self.ev(a, want)
-        if not isinstance(v.ty, ListT):
-            self.err(n, f"list() of {v.ty} is not supported (sets and dicts have no fixed order)")
+        v, order = self.as_list(a, want, "list")
+        if order:
+            if self.ghost:
+                self.err(n, "list() of a set or dict can be in any order, so it has no single value in a contract")
+            return V(self.ssa(order(self.fresh("order", INT, n)), v.ty, "list"), v.ty)
         self._copyable(v, n)
         return V(v.term, v.ty)
+
+    def py_deque(self, n, want):
+        want = self._want(want, DequeT)
+        if not n.args:
+            return V(self.w.th(want).empty, want) if want else V(None, DequeT(UNKNOWN))
+        v = self.py_list(n, ListT(want.elem) if want else None)
+        return V(v.term, DequeT(v.ty.elem))
+
+    def py_Counter(self, n, want):
+        want = self._want(want, CounterT)
+        if not n.args:
+            return V(self.w.th(want).empty, want) if want else V(None, CounterT(UNKNOWN))
+        v, order = self.as_list(self.one(n), ListT(want.elem) if want else None, "Counter")
+        ty = CounterT(v.ty.elem)
+        self.module.check_type(ty, n)
+        return V(self.w.counter_of(v.ty.elem)(v.term), ty)
 
     def py_set(self, n, want):
         if not n.args:
@@ -1855,7 +2097,9 @@ class Verifier:
             if isinstance(v.ty, DictT):
                 self._copyable(v, n)
                 return V(v.term, v.ty)
-            self.err(n, "dict() only copies another dict")
+            if isinstance(v.ty, CounterT):  # keys are hashable and values are int, so nothing is shared
+                return V(v.term, v.ty.rep)
+            self.err(n, "dict() only copies another dict or a Counter")
         return self.ev_Dict(ast.copy_location(ast.Dict([], []), n), want)
 
     def py_deepcopy(self, n, want):
@@ -1865,16 +2109,32 @@ class Verifier:
     # -- methods
     MUTATORS = {
         "append": 1, "pop": None, "extend": 1, "insert": 2, "clear": 0, "reverse": 0, "remove": 1, "sort": 0, "add": 1, "discard": 1, "update": 1,
+        "appendleft": 1, "popleft": 0, "setdefault": 2,
     }  # fmt: skip
 
     def method_call(self, n, want):
-        name = n.func.attr
-        v = self.ev(n.func.value)
+        name, on = n.func.attr, n.func.value
+        x = self.module.lookup(on.id) if isinstance(on, ast.Name) and on.id not in self.st.env and on.id not in self.locals else None
+        if isinstance(x, Library):
+            g = x.module.scope.get(name)
+            if not isinstance(g, FuncInfo):
+                self.err(n, f"pyverus has no contract for {on.id}.{name}; wrap it in a @tested or @trusted function")
+            return self.user_call(g, None, n, want)
+        if isinstance(x, ClassInfo):
+            g = x.methods.get(name)
+            if not isinstance(g, FuncInfo) or not g.static:
+                self.err(n, f"{on.id}.{name} is not a @staticmethod that pyverus checks")
+            return self.user_call(g, None, n, want)
+        v = self.ev(on)
         if isinstance(v.ty, UnionT):
             ms = [m for m in v.ty.members if isinstance(m, ClassT) and name in self.w.classes[m.name].methods]
-            v = self.coerce(v, ms[0], n) if len(ms) == 1 else self.unwrap(v, n, (ListT, SetT, DictT, Prim))
+            v = self.coerce(v, ms[0], n) if len(ms) == 1 else self.unwrap(v, n, (ListT, SetT, DictT, DequeT, CounterT, Prim))
         if isinstance(v.ty, ClassT):
             m = self.w.classes[v.ty.name].methods.get(name)
+            if isinstance(m, FuncInfo) and m.prop:
+                self.err(n, f"`{name}` is a @property, so it is used without parentheses")
+            if name.startswith("__"):
+                self.err(n, f"{name} cannot be called directly")
             if isinstance(m, FuncInfo):
                 return self.user_call(m, v, n, want)
             self.err(n, f"cannot call {v.ty}.{name}: {m.why}" if m else f"{v.ty} has no method `{name}`")
@@ -1882,8 +2142,10 @@ class Verifier:
             self.err(n, f"keyword arguments of .{name}() are not supported")
         if v.term is None:
             self.err(n, "method call on an empty literal")
-        kind = "str" if v.ty == STR else "list" if isinstance(v.ty, ListT) else "set" if isinstance(v.ty, SetT) else "dict" if isinstance(v.ty, DictT) else None
+        kind = "deque" if isinstance(v.ty, DequeT) else "counter" if isinstance(v.ty, CounterT) else "str" if v.ty == STR else "list" if isinstance(v.ty, ListT) else "set" if isinstance(v.ty, SetT) else "dict" if isinstance(v.ty, DictT) else None
         f = getattr(self, f"m_{kind}_{name}", None)
+        if f is None and kind == "str" and name in self.STR_METHODS:
+            return self.str_method(v, name, n)
         if f is None:
             self.err(n, f"method .{name}() of {v.ty} is not supported")
         if name in self.MUTATORS and kind != "str":
@@ -1892,6 +2154,96 @@ class Verifier:
             if self.allow_mut is not n:
                 self.err(n, f".{name}() modifies the {kind}, so use it as a statement of its own, or as `x = ....{name}(...)`")
         return f(v, self.w.th(v.ty), n)
+
+    # what each string method takes, and what it returns; more in World.str_method
+    STR_METHODS = {
+        **{m: ((), STR) for m in ("upper", "lower", "casefold", "capitalize", "title", "swapcase")},
+        **{m: ((STR,), STR) for m in ("strip", "lstrip", "rstrip")},
+        **{m: ((), BOOL) for m in ("isdigit", "isdecimal", "isnumeric", "isalpha", "isalnum", "isspace", "isupper", "islower", "isidentifier", "isascii")},
+        "removeprefix": ((STR,), STR), "removesuffix": ((STR,), STR), "replace": ((STR, STR), STR),
+        "find": ((STR,), INT), "rfind": ((STR,), INT), "count": ((STR,), INT),
+        "split": ((STR,), ListT(STR)), "splitlines": ((), ListT(STR)), "join": ((ListT(STR),), STR),
+    }  # fmt: skip
+
+    def str_method(self, v, name, n):
+        want, ret = self.STR_METHODS[name]
+        optional = name in ("strip", "lstrip", "rstrip", "split")
+        if len(n.args) != len(want) and not (optional and not n.args):
+            self.err(n, f".{name}() is only supported with {len(want)} argument(s)" + (" or none" if optional else ""))
+        if name == "join":
+            xs, order = self.as_list(n.args[0], ListT(STR), "join")
+            if order:
+                if self.ghost:
+                    self.err(n, "the items of a set or dict can be joined in any order, so this has no single value in a contract")
+                xs = V(order(self.fresh("order", INT, n)), xs.ty)
+            args = [self.coerce(xs, ListT(STR), n).term]
+        else:
+            args = [self.ev_as(a, t).term for a, t in zip(n.args, want)]
+        if name == "split" and args:
+            ln = self.w.th(STR).len(args[0])
+            self.fails("ValueError", ln == 0, ln > 0, "the separator of split() may be empty", n)
+        return V(self.w.str_method(name, v.term, *args), ret)
+
+    # -- deque and Counter
+    def m_deque_append(self, v, t, n):
+        return self._put(v, t.push(v.term, self._elem(v, self.one(n))), n)
+
+    def m_deque_appendleft(self, v, t, n):
+        return self._put(v, t.cat(t.push(t.empty, self._elem(v, self.one(n))), v.term), n)
+
+    def m_deque_pop(self, v, t, n):
+        self.one(n, 0)
+        ln = t.len(v.term)
+        self.fails("IndexError", ln == 0, ln > 0, "pop() from a deque that may be empty", n)
+        return self._put(v, t.slice(v.term, num(0), ln - 1), n, V(t.idx(v.term, ln - 1), v.ty.elem))
+
+    def m_deque_popleft(self, v, t, n):
+        self.one(n, 0)
+        ln = t.len(v.term)
+        self.fails("IndexError", ln == 0, ln > 0, "popleft() from a deque that may be empty", n)
+        return self._put(v, t.slice(v.term, num(1), ln), n, V(t.idx(v.term, num(0)), v.ty.elem))
+
+    def m_deque_clear(self, v, t, n):
+        self.one(n, 0)
+        return self._put(v, t.empty, n)
+
+    m_counter_clear = m_deque_clear
+
+    def m_deque_copy(self, v, t, n):
+        self.one(n, 0)
+        self._copyable(v, n)
+        return V(v.term, v.ty)
+
+    m_counter_copy = m_deque_copy
+
+    def m_deque_count(self, v, t, n):
+        self.comparable(v.ty.elem, n)
+        return V(t.count(v.term, self.ev_as(self.one(n), v.ty.elem).term), INT)
+
+    def m_deque_extend(self, v, t, n):
+        if self.mutable(v.ty.elem):
+            self.err(n, "extending with mutable elements would create aliases; append them one by one")
+        ys, order = self.as_list(self.one(n), ListT(v.ty.elem), "extend")
+        if order:
+            ys = V(order(self.fresh("order", INT, n)), ys.ty)
+        return self._put(v, t.cat(v.term, self.coerce(ys, ListT(v.ty.elem), n).term), n)
+
+    def m_counter_most_common(self, v, t, n):
+        """The same as sorting the items by falling count; items with equal counts come in the order
+        in which they were first counted, which is not modelled."""
+        if self.ghost:
+            self.err(n, "most_common() can list equal counts in any order, so it has no single value in a contract; describe the result")
+        w, d = self.w, V(v.term, v.ty.rep)
+        ety = TupleT((v.ty.elem, INT))
+        xs = w.dict_list(d.ty, d.term, self.keys_of(d), self.fresh("order", INT, n), "items")
+        x = self.raw("item", ety)
+        r = w.sorted_by(ety, xs, x, INT, -w.field(ety, x, 1), FALSE)
+        lt = w.th(ListT(ety))
+        if n.args:
+            k = self.ev_as(self.one(n), INT).term
+            self.need(k >= 0, "the number for most_common() may be negative", n)
+            r = lt.slice(r, num(0), k)
+        return V(self.ssa(r, ListT(ety), "common"), ListT(ety))
 
     def _none(self):
         return V(self.w.make(NONE, []), NONE)
@@ -1941,16 +2293,10 @@ class Verifier:
     m_set_clear = m_dict_clear = m_list_clear
 
     def m_list_reverse(self, v, t, n):
-        r, i, x = self.fresh("reversed", v.ty, n), z3.Int("i"), z3.Const("x", self.w.sort(v.ty.elem))
-        ln = t.len(v.term)
-        self.assume(t.len(r) == ln)
-        self.assume(z3.ForAll([i], z3.Implies(z3.And(0 <= i, i < ln), t.idx(r, i) == t.idx(v.term, ln - 1 - i)), patterns=[t.idx(r, i)]))
-        self.assume(z3.ForAll([i], z3.Implies(z3.And(0 <= i, i < ln), t.idx(v.term, i) == t.idx(r, ln - 1 - i)), patterns=[t.idx(v.term, i)]))
-        self.assume(z3.ForAll([x], t.has(r, x) == t.has(v.term, x), patterns=[t.has(r, x)]))
-        self.assume(z3.ForAll([x], t.count(r, x) == t.count(v.term, x), patterns=[t.count(r, x)]))
-        return self._put(v, r, n)
+        return self._put(v, self.w.reverse(v.ty)(v.term), n)
 
     def m_list_remove(self, v, t, n):
+        self.comparable(v.ty.elem, n)
         x = self.ev_as(self.one(n), v.ty.elem).term
         self.fails("ValueError", z3.Not(t.has(v.term, x)), t.has(v.term, x), "remove() of an element that may be absent", n)
         return self._put(v, self._cut(t, v.term, t.pos(v.term, x)), n)
@@ -1973,9 +2319,11 @@ class Verifier:
         return V(v.term, v.ty)
 
     def m_list_count(self, v, t, n):
+        self.comparable(v.ty.elem, n)
         return V(t.count(v.term, self.ev_as(self.one(n), v.ty.elem).term), INT)
 
     def m_list_index(self, v, t, n):
+        self.comparable(v.ty.elem, n)
         x = self.ev_as(self.one(n), v.ty.elem).term
         self.fails("ValueError", z3.Not(t.has(v.term, x)), t.has(v.term, x), "index() of an element that may be absent", n)
         return V(t.pos(v.term, x), INT)
@@ -2006,6 +2354,24 @@ class Verifier:
             d = self.ev(n.args[1], v.ty.val)
         ty = self.join_types(val.ty, d.ty, n)
         return V(z3.If(has, self.coerce(val, ty, n).term, self.coerce(d, ty, n).term), ty)
+
+    def m_dict_setdefault(self, v, t, n):
+        if self.mutable(v.ty.val):
+            self.err(n, "setdefault() would create an alias of a mutable value; use it as d.setdefault(k, []).append(x), or test `k not in d`")
+        self.one(n, 2)
+        k, d = self.ev_as(n.args[0], v.ty.key).term, self.ev_as(n.args[1], v.ty.val).term
+        has = t.has(v.term, k)
+        return self._put(v, z3.If(has, v.term, t.upd(v.term, k, d)), n, V(z3.If(has, t.get(v.term, k), d), v.ty.val))
+
+    def m_dict_update(self, v, t, n):
+        if self.mutable(v.ty.val):
+            self.err(n, "update() would create aliases of the mutable values; copy them one by one")
+        return self._put(v, self.w.merged(v.ty)(v.term, self.ev_as(self.one(n), v.ty).term), n)
+
+    def m_set_update(self, v, t, n):
+        xs = self.ev(self.one(n), v.ty)
+        other = self.w.set_of_list(v.ty.elem)(self.coerce(xs, ListT(v.ty.elem), n).term) if isinstance(xs.ty, ListT) else self.coerce(xs, v.ty, n).term
+        return self._put(v, t.union(v.term, other), n)
 
     def m_dict_pop(self, v, t, n):
         k = self.ev_as(self.one(n), v.ty.key).term
@@ -2059,6 +2425,8 @@ class Verifier:
             else:
                 self.err(p, f"a value of type {v.ty} is never a {t}")
             names = [f for f, _ in w.classes[t.name].fields]
+            if p.patterns and w.classes[t.name].plain:
+                self.err(p, f"{t} is not a dataclass, so its fields have to be named in a pattern, as in {t}(x=...)")
             if len(p.patterns) > len(names) or set(p.kwd_attrs) - set(names):
                 self.err(p, f"pattern does not fit the fields of {t}")
             conds, binds = [c], []
@@ -2123,8 +2491,8 @@ class Verifier:
         if self.ghost:
             self.err(target, "specification and proof code cannot modify values")
         if isinstance(target, ast.Subscript):
-            c = self.unwrap(self.ev(target.value), target, (ListT, DictT))
-            if isinstance(c.ty, DictT):
+            c = self.unwrap(self.ev(target.value), target, (ListT, DictT, CounterT))
+            if isinstance(c.ty, (DictT, CounterT)):
                 k = self.ev_as(target.slice, c.ty.key).term
                 step, ty = ("key", k), c.ty.val
             elif isinstance(c.ty, ListT) and not isinstance(target.slice, ast.Slice) and c.term is not None:
@@ -2205,6 +2573,11 @@ class Verifier:
         self.assign(t, self.rhs(s.value, want), s)
 
     def st_AnnAssign(self, s):
+        if isinstance(s.target, ast.Attribute) and self.fn.init and s.value:  # self.x: T = ...
+            if self.type_of(s.annotation) != self.ev(s.target).ty:
+                self.err(s, f"`{s.target.attr}` already has type {self.ev(s.target).ty}")
+            self.st_Assign(ast.copy_location(ast.Assign([s.target], s.value), s))
+            return
         if not isinstance(s.target, ast.Name):
             self.err(s, "only plain names can be annotated")
         ty = self.type_of(s.annotation)
@@ -2293,6 +2666,16 @@ class Verifier:
             self.err(n, f"{k}(...) has no effect here")
         if self.ghost_rhs(n) is not None:
             return
+        # d.setdefault(k, []).append(x)
+        g = n.func.value if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) else None
+        if isinstance(g, ast.Call) and isinstance(g.func, ast.Attribute) and g.func.attr == "setdefault" and len(g.args) == 2 and not self.ghost:
+            d, (k, new) = g.func.value, g.args
+            empty = isinstance(new, (ast.List, ast.Dict)) and not getattr(new, "elts", getattr(new, "keys", None)) or isinstance(new, ast.Call) and ast.unparse(new) in ("set()", "list()", "dict()")
+            if empty and not has_calls(d) and isinstance(self.ev(d).ty, DictT):
+                item = lambda ctx: ast.copy_location(ast.Subscript(d, k, ctx), g)
+                absent = ast.copy_location(ast.Compare(k, [ast.NotIn()], [d]), g)
+                self.st_If(ast.copy_location(ast.If(absent, [ast.copy_location(ast.Assign([item(ast.Store())], new), g)], []), g))
+                n = ast.copy_location(ast.Call(ast.copy_location(ast.Attribute(item(ast.Load()), n.func.attr, ast.Load()), n), n.args, n.keywords), n)
         self.rhs(n)
 
     def st_With(self, s):
@@ -2363,6 +2746,9 @@ class Verifier:
             with self.scope(self.fn.module, env, self.entry, self.tmap, self.own, True):
                 g = self.clause(c, v)
             self.oblige(g, "postcondition may not hold when the function returns here", node, (self.fn.module, c))
+        for p in self.fn.modifies:
+            self.keep_rules(f"`{p}`", self.st.env[p].v, node)
+        self.keep_rules("the result", v, node)
         self.st.alive = False
 
     def st_Raise(self, s):
@@ -2628,7 +3014,7 @@ class Verifier:
         if isinstance(s, V):
             return self.assign(target, s, node)
         if isinstance(target, ast.Name):
-            return self.assign(target, self.pack(s), node)
+            return self.assign(target, self.pack(s, target), node)
         if not isinstance(target, (ast.Tuple, ast.List)) or len(target.elts) != len(s):
             self.err(target, f"expected {len(s)} loop variables")
         for t, x in zip(target.elts, s):
@@ -2704,6 +3090,8 @@ class Verifier:
                 with self.scope(f.module, env, self.entry, self.tmap, self.own, True):
                     fact = self.clause(c, r)
                 self.assume(fact)
+            for x in [r, *(env[n].v for n in f.modifies)]:
+                self.know_rules("result", x)
             outs.append([r, *(env[n].v for n in f.modifies)])
         with self.setting(ghost=True):
             for a, b in zip(*outs):
@@ -2726,7 +3114,15 @@ class Verifier:
             for c in f.requires:
                 self.assume(self.cond(c))
                 self.note("requires", c)
+        if f.mode == "exec":
+            for p, t in f.params:
+                if not (f.init and p == f.params[0][0]):
+                    self.know_rules(p, self.st.env[p].v)
         self.pre_facts = list(self.st.facts)
+
+
+def ret_of_init(f):
+    return ClassT(f.cls.name)
 
 
 def has_calls(node):
@@ -2736,7 +3132,7 @@ def has_calls(node):
 def type_vars(t):
     if isinstance(t, VarT):
         return {t.name}
-    parts = (t.elem,) if isinstance(t, (ListT, SetT)) else (t.key, t.val) if isinstance(t, DictT) else t.elems if isinstance(t, TupleT) else t.members if isinstance(t, UnionT) else ()
+    parts = (t.elem,) if isinstance(t, (ListT, SetT, DequeT, CounterT)) else (t.key, t.val) if isinstance(t, DictT) else t.elems if isinstance(t, TupleT) else t.members if isinstance(t, UnionT) else ()
     return set().union(*map(type_vars, parts)) if parts else set()
 
 

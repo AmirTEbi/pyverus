@@ -88,6 +88,9 @@ def cmd_check(a):
         except (SyntaxError, OSError) as e:
             print(f"{paint('error', 'red')}: cannot read {path}: {e}")
             return 2
+        if a.function and not any(f.name == a.function for f in m.functions):
+            full = [f.name for f in m.functions if f.name.endswith("." + a.function)]
+            a.function = full[0] if len(full) == 1 else a.function
         file_diags += [unsupported(e, m) for e in all_errors(m)]
         if original:
             file_diags += strict.compare(m, original)
@@ -145,7 +148,12 @@ def cmd_check(a):
             print(f"note: {r.name} contains {r.assumes} assume(...) statement(s), believed without proof")
         if r.partial:
             print(f"note: {r.name} is @verify(partial=True): it may run forever")
+    library = [p for p in unchecked if p.parent == Path(__file__).parent / "contracts"]
+    if library:
+        print(f"note: contracts of the standard library believed without proof: {', '.join(p.stem for p in library)}")
     for p in unchecked:
+        if p.is_relative_to(Path(__file__).parent):
+            continue
         print(f"note: contracts imported from {p} were used but not checked in this run")
     n = sum(r.ok and not r.trusted for r in results)
     errs = len(failed) + len(file_diags)
@@ -273,7 +281,7 @@ def cmd_erase(a):
     def clean(body):
         out = []
         for s in body:
-            if s in ghosts or isinstance(s, ast.ImportFrom) and s.module in ("pyverus", "pyverus.inputs"):
+            if s in ghosts or isinstance(s, ast.ImportFrom) and s.module in ("pyverus", "pyverus.inputs", "pyverus.lib"):
                 continue
             if isinstance(s, ast.FunctionDef) and any(m._deco(d)[0] == "tested" for d in s.decorator_list):
                 Eraser(kind, keep_asserts=True).function(s)
@@ -281,7 +289,7 @@ def cmd_erase(a):
             elif isinstance(s, ast.ClassDef):
                 s.body = clean(s.body) or [ast.Pass()]
             elif isinstance(s, ast.FunctionDef) and any(f.node is s for f in m.functions):
-                er.function(s).decorator_list = []
+                er.function(s).decorator_list = [d for d in s.decorator_list if isinstance(d, ast.Name) and d.id in ("property", "staticmethod")]
             out.append(s)
         return out
 

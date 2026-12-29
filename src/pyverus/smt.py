@@ -146,6 +146,8 @@ class World:
             return z3.BoolSort()
         if ty in self.sorts:
             return self.sorts[ty]
+        if isinstance(ty, (DequeT, CounterT)):
+            return self.sort(ty.rep)
         if ty == STR or isinstance(ty, (ListT, SetT, DictT, VarT)):
             assert not has_unknown(ty), ty
             s = self.sorts[ty] = z3.DeclareSort(self.name(str(ty)))
@@ -231,7 +233,7 @@ class World:
             ca, cb = self.as_char(a), self.as_char(b)
             if ca is not None and cb is not None:
                 return ca == cb
-        if ty == STR or isinstance(ty, (ListT, SetT, DictT)):
+        if ty == STR or isinstance(ty, (ListT, SetT, DictT, DequeT, CounterT)):
             return self.th(ty).ext_eq(a, b)
         if isinstance(ty, TupleT) or (isinstance(ty, ClassT) and not self._recursive(ty)):
             fs = self._parts(ty)[0][1]
@@ -275,6 +277,7 @@ class World:
 
     # -- theories of containers
     def th(self, ty) -> Theory:
+        ty = getattr(ty, "rep", ty)
         if ty not in self.theories:
             t = self.theories[ty] = Theory(ty, self.sort(ty))
             if ty == STR or isinstance(ty, ListT):
@@ -377,6 +380,78 @@ class World:
             le = (lambda p, q: p <= q) if which == "max" else (lambda p, q: q <= p)
             self.ax(which + " bound", [s, i], Implies(z3.And(0 <= i, i < t.len(s)), le(t.idx(s, i), m(s))), MultiPattern(m(s), t.idx(s, i)))
         return getattr(t, which)
+
+    def reverse(self, ty):
+        """xs[::-1], for lists and strings"""
+        t = self.th(ty)
+        if not hasattr(t, "rev"):
+            S = t.sort
+            f = t.rev = self.fn("rev", t.ty, S, S)
+            s, i, x = z3.Const("s", S), z3.Int("i"), z3.Const("x", t.idx.range())
+            ln, ok, MP = t.len(s), z3.And(0 <= i, i < t.len(s)), MultiPattern
+            ax = lambda n, *r: self.ax("rev " + n, *r)
+            ax("len", [s], t.len(f(s)) == ln, f(s))
+            ax("idx", [s, i], Implies(ok, t.idx(f(s), i) == t.idx(s, ln - 1 - i)), t.idx(f(s), i))
+            ax("idx back", [s, i], Implies(ok, t.idx(s, i) == t.idx(f(s), ln - 1 - i)), MP(f(s), t.idx(s, i)))
+            ax("has", [s, x], t.has(f(s), x) == t.has(s, x), t.has(f(s), x), MP(f(s), t.has(s, x)))
+            ax("count", [s, x], t.count(f(s), x) == t.count(s, x), t.count(f(s), x), MP(f(s), t.count(s, x)))
+            ax("twice", [s], f(f(s)) == s, f(f(s)))
+        return t.rev
+
+    def counter_of(self, ety):
+        """Counter(xs)"""
+        lt, m = self.th(ListT(ety)), self.th(DictT(ety, INT))
+        if not hasattr(m, "counter"):
+            f = m.counter = self.fn("counter", lt.ty, lt.sort, m.sort)
+            s, x = z3.Const("s", lt.sort), z3.Const("x", self.sort(ety))
+            MP = MultiPattern
+            self.ax("counter has", [s, x], m.has(f(s), x) == lt.has(s, x), m.has(f(s), x), MP(f(s), lt.has(s, x)))
+            self.ax("counter get", [s, x], Implies(lt.has(s, x), m.get(f(s), x) == lt.count(s, x)), m.get(f(s), x), MP(f(s), lt.count(s, x)))
+            self.ax("counter len", [s], m.len(f(s)) == self.th(SetT(ety)).len(self.set_of_list(ety)(s)), f(s))
+        return m.counter
+
+    def merged(self, ty):
+        """The dict m after m.update(n)"""
+        t = self.th(ty)
+        if not hasattr(t, "merge"):
+            f = t.merge = self.fn("dmerge", t.ty, t.sort, t.sort, t.sort)
+            m, n, k = z3.Const("m", t.sort), z3.Const("n", t.sort), z3.Const("k", self.sort(ty.key))
+            r, MP = f(m, n), MultiPattern
+            self.ax("merge has", [m, n, k], t.has(r, k) == z3.Or(t.has(m, k), t.has(n, k)), t.has(r, k), MP(r, t.has(m, k)), MP(r, t.has(n, k)))
+            self.ax("merge get", [m, n, k], Implies(z3.Or(t.has(m, k), t.has(n, k)), t.get(r, k) == z3.If(t.has(n, k), t.get(n, k), t.get(m, k))),
+                    t.get(r, k), MP(r, t.get(m, k)), MP(r, t.get(n, k)))
+            self.ax("merge len", [m, n], z3.And(t.len(r) >= t.len(m), t.len(r) >= t.len(n), t.len(r) <= t.len(m) + t.len(n)), r)
+        return t.merge
+
+    # String methods that are not described completely. The same input always gives the same output,
+    # so contracts can name the result; beyond that only the facts below are known.
+    def str_method(self, name, *args):
+        """name: a str method, or "int" / "isint" for int(s) and whether that works."""
+        t, L = self.th(STR), ListT(STR)
+        memo = self.__dict__.setdefault("_strfns", {})
+        key = (name, len(args))
+        if key not in memo:
+            S, I, B = t.sort, z3.IntSort(), z3.BoolSort()
+            out = B if name.startswith("is") else I if name in ("find", "rfind", "count", "int") else self.sort(L) if name in ("split", "splitlines") else S
+            f = memo[key] = z3.Function(self.name(f"str_{name}{len(args)}"), *[a.sort() for a in args], out)
+            vs = [z3.Const(f"a{i}", a.sort()) for i, a in enumerate(args)]
+            s, r, ln = vs[0], f(*vs), t.len
+            ax = lambda n, body, *p: self.ax(f"str {name} {n}", vs, body, *(p or [r]))
+            if name.startswith("is") and name != "isascii":
+                ax("not empty", Implies(r, ln(s) > 0))
+            elif name in ("strip", "lstrip", "rstrip", "removeprefix", "removesuffix"):
+                ax("shorter", ln(r) <= ln(s))
+            elif name in ("find", "rfind"):
+                ax("range", z3.And(r >= -1, Implies(r >= 0, z3.And(r + ln(vs[1]) <= ln(s), t.ext_eq(t.slice(s, r, r + ln(vs[1])), vs[1])))))
+            elif name == "count":
+                ax("range", z3.And(r >= 0, r <= ln(s) + 1))
+            elif name == "split" and len(args) == 2:
+                ax("not empty", Implies(ln(vs[1]) > 0, self.th(L).len(r) >= 1))
+            elif name == "join":
+                l = self.th(L)
+                ax("none", Implies(l.len(vs[1]) == 0, r == t.empty))
+                ax("one", Implies(l.len(vs[1]) == 1, r == l.idx(vs[1], 0)))
+        return memo[key](*args)
 
     def orderable(self, ty):
         return ty in (INT, BOOL, STR) or isinstance(ty, TupleT) and all(map(self.orderable, ty.elems))

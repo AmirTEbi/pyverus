@@ -53,6 +53,8 @@ def location(module, node):
 
 
 def code(module, node):
+    if isinstance(node, ast.Name):  # may be made up, with the position of something larger
+        return node.id
     return " ".join((ast.get_source_segment(module.source, node) or ast.unparse(node)).split())
 
 
@@ -74,6 +76,8 @@ def show(model, world, v, depth=0) -> str:
 
     if depth > 3:
         return "..."
+    if isinstance(ty, DequeT):
+        return f"deque({show(model, world, V(v.term, ty.rep), depth)})"
     if ty == STR or isinstance(ty, ListT):
         t = world.th(ty)
         n = ev(t.len(v.term))
@@ -93,7 +97,7 @@ def show(model, world, v, depth=0) -> str:
         for m in ty.members:
             if z3.is_true(ev(world.is_member(ty, v.term, m))):
                 return show(model, world, V(world.project(ty, v.term, m), m), depth)
-    if isinstance(ty, (SetT, DictT)):
+    if isinstance(ty, (SetT, DictT, CounterT)):
         return f"<{ty} with {ev(world.th(ty).len(v.term))} item(s)>"
     return f"<some {ty}>"
 
@@ -171,7 +175,29 @@ def _verify(fn, timeout, smt_dir) -> Result:
     return res
 
 
-def check_one(o: Obligation, solver, v, ms, smt_file):
+def small(world, watch, size, number):
+    """Facts that make a counterexample easy to read: short lists and small numbers."""
+    out = []
+
+    def go(ty, x):
+        if ty == INT and number:
+            out.append(z3.And(x >= -number, x <= number))
+        elif ty == STR or isinstance(ty, (ListT, SetT, DictT, DequeT, CounterT)):
+            t = world.th(ty)
+            out.append(t.len(x) <= size)
+            if isinstance(ty, (ListT, DequeT)) and ty.elem == INT and number:
+                out.extend(z3.And(t.idx(x, i) >= -number, t.idx(x, i) <= number) for i in range(size))
+        elif isinstance(ty, (TupleT, ClassT)) and not world._recursive(ty):
+            for i, (_, t) in enumerate(world._parts(ty)[0][1]):
+                go(t, world.field(ty, x, i))
+
+    for _, v in watch:
+        if v.term is not None:
+            go(v.ty, v.term)
+    return out
+
+
+def check_one(o: Obligation, solver, v, ms, smt_file, explain=True):
     if o.nonlinear:
         solver = z3.Solver()
         solver.set("timeout", ms)
@@ -189,9 +215,22 @@ def check_one(o: Obligation, solver, v, ms, smt_file):
         if o.clause:
             d.note = ("this is the clause", *location(*o.clause))
         d.known = list(dict.fromkeys((label, code(module, node), node.lineno) for label, module, node in o.known or [] if not o.clause or node is not o.clause[1] or label == "invariant"))
-        if not late:
+        if not late and explain:
             try:
                 m = solver.model()
+                solver.set("timeout", min(ms, 500))
+                for size, number in ((2, 9), (4, 99), (4, None)):
+                    solver.push()
+                    solver.add(*small(v.w, o.watch or [], size, number))
+                    try:
+                        if solver.check() != z3.unsat:  # it still fails, so show this simpler case
+                            m = solver.model()
+                            break
+                    except z3.Z3Exception:
+                        pass
+                    finally:
+                        solver.pop()
+                        solver.set("timeout", ms)
                 d.values = [(n, show(m, v.w, x)) for n, x in o.watch or []]
             except (z3.Z3Exception, AttributeError):
                 pass

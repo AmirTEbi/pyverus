@@ -90,6 +90,46 @@ def first_at_least(xs: list[int], t: int) -> int:
     return lo
 ```
 
+- After the loop changes `xs`, even `len(xs)` is forgotten. Add `invariant(len(xs) == len(old(xs)))` if it stays the same.
+- In `for x in xs:` an invariant cannot see that `x` is `xs[k]`. If the proof needs positions, loop over `range(len(xs))`.
+
+## Words for contracts
+
+- `all(... for i in range(n))`, `any(...)`: over the items of a collection or a range. Prefer these.
+- `forall(lambda k: P(k))`, `exists(lambda k: P(k))`: over all values. pyverus guesses the type of `k` from how it is used. To say it yourself: `forall(lambda k: P(k), k=str)`.
+- `implies(a, b)`: if `a` then `b`. `old(x)`: `x` before the call.
+- `permutation(xs, ys)`: the same items, possibly in another order.
+
+## Classes
+
+```python
+class Counter3:
+    @verify
+    def __init__(self, limit: int) -> None:
+        requires(limit > 0)
+        ensures(self.limit == limit and self.n == 0)
+        self.limit = limit
+        self.n = 0
+
+    @rule
+    def in_range(self) -> bool:
+        return 0 <= self.n <= self.limit
+
+    @verify
+    def up(self) -> bool:
+        modifies(self)
+        ensures(self.limit == old(self.limit))
+        ensures(lambda r: r == (old(self.n) < self.limit) and self.n == old(self.n) + (1 if r else 0))
+        if self.n == self.limit:
+            return False
+        self.n += 1
+        return True
+```
+
+- Set all fields at the top level of `__init__`. Annotate empty containers: `self.items: list[int] = []`.
+- A `@rule` is assumed for every object you get and must hold again when you return, raise, or pass the object on. Adding a rule to a class of the original file counts as changing the contract.
+- `@property` and `@staticmethod` go above `@verify`.
+
 ## Harder proofs, in this order
 
 1. `assert fact` as a stepping stone.
@@ -100,8 +140,10 @@ def first_at_least(xs: list[int], t: int) -> int:
 
 ## What is supported
 
-Types: `int`, `bool`, `str`, `None`, `list`, `dict`, `set`, fixed-size `tuple`, `@dataclass`, unions, type parameters. Every parameter needs an annotation.
+Types: `int`, `bool`, `str`, `None`, `list`, `dict`, `set`, fixed-size `tuple`, `@dataclass`, ordinary classes, `deque`, `Counter`, unions, type parameters. `Sequence` and `Iterable` mean `list`, `Mapping` means `dict`. Every parameter needs an annotation.
 
-Not supported in `@verify`: `float`, NumPy, pandas, inheritance, closures, generators, `async`, I/O, computed negative indexes. Calls that change something, such as `xs.pop()`, must be a statement of their own or `x = xs.pop()`.
+Standard library: `math.isqrt`, `gcd`, `factorial`, `comb`; `bisect`; `heappush`, `heappop`, `heapify`; `randint`, `choice`, `shuffle` and similar. Wrap anything else in a `@trusted` function only if the person who asked agrees.
+
+Not supported in `@verify`: `float`, NumPy, pandas, inheritance, generic classes, `Enum`, regular expressions, closures, generators, `async`, I/O, computed negative indexes. Calls that change something, such as `xs.pop()`, must be a statement of their own or `x = xs.pop()`.
 
 A function that changes an argument needs `modifies(xs)`. `old(xs)` is the value before the call. Exceptions must be caught or declared with `raises(E, condition)`.

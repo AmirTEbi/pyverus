@@ -2,6 +2,12 @@
 from pyverus import *
 
 
+@spec
+def is_heap(xs: list[int]) -> bool:
+    """The order that heapq works with: no item is smaller than the one above it."""
+    return all(xs[(i - 1) // 2] <= xs[i] for i in range(1, len(xs)))
+
+
 @proof
 def sum_concat(xs: list[int], ys: list[int]) -> None:
     """sum(xs + ys) == sum(xs) + sum(ys)"""

@@ -43,7 +43,7 @@ def functions(m):
 
 
 def kind(m, node):
-    return next((k for k in (m._deco(d)[0] for d in node.decorator_list) if k in ("verify", "spec", "proof", "trusted", "tested")), None)
+    return next((k for k in (m._deco(d)[0] for d in node.decorator_list) if k in ("verify", "spec", "proof", "trusted", "tested", "rule")), None)
 
 
 def cheats(m: Module, original: Module | None = None) -> list[Diagnostic]:
@@ -163,6 +163,9 @@ def compare(m: Module, original: Module) -> list[Diagnostic]:
                 out.append(problem(m, extra[0] if extra else g, f"the contract of {name} is not the original one: {what}"))
         elif text(f) != text(g):
             out.append(problem(m, g, f"{name} was changed; only the bodies of @verify, @proof and @tested functions may change"))
+    for name, g in new.items():
+        if kind(m, g) == "rule" and name not in old and name.split(".")[0] in {s.name for s in original.tree.body if isinstance(s, ast.ClassDef)}:
+            out.append(problem(m, g, f"{name} is a new @rule, which adds a requirement to every function that takes a {name.split('.')[0]}"))
     here = {text(s) for s in m.tree.body}
     for s in original.tree.body:
         if isinstance(s, ast.ClassDef):

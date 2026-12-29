@@ -46,6 +46,43 @@ class DictT(Ty):
 
 
 @dataclass(frozen=True)
+class DequeT(Ty):
+    """collections.deque. In logic it is the same as a list, but it is a type of its own, because
+    Python treats the two differently: they are never equal, and a deque has no slices."""
+
+    elem: Ty
+
+    @property
+    def rep(self):
+        return ListT(self.elem)
+
+    def __str__(self):
+        return f"deque[{self.elem}]"
+
+
+@dataclass(frozen=True)
+class CounterT(Ty):
+    """collections.Counter: in logic a dict of counts. Reading an absent key gives 0."""
+
+    elem: Ty
+
+    @property
+    def rep(self):
+        return DictT(self.elem, INT)
+
+    @property
+    def key(self):
+        return self.elem
+
+    @property
+    def val(self):
+        return INT
+
+    def __str__(self):
+        return f"Counter[{self.elem}]"
+
+
+@dataclass(frozen=True)
 class TupleT(Ty):
     elems: tuple
 
@@ -103,8 +140,8 @@ def subst(ty: Ty, m: dict) -> Ty:
         return m.get(ty.name, ty)
     if isinstance(ty, ListT):
         return ListT(subst(ty.elem, m))
-    if isinstance(ty, SetT):
-        return SetT(subst(ty.elem, m))
+    if isinstance(ty, (SetT, DequeT, CounterT)):
+        return type(ty)(subst(ty.elem, m))
     if isinstance(ty, DictT):
         return DictT(subst(ty.key, m), subst(ty.val, m))
     if isinstance(ty, TupleT):
@@ -117,7 +154,7 @@ def subst(ty: Ty, m: dict) -> Ty:
 def has_unknown(ty: Ty) -> bool:
     if ty == UNKNOWN:
         return True
-    if isinstance(ty, (ListT, SetT)):
+    if isinstance(ty, (ListT, SetT, DequeT, CounterT)):
         return has_unknown(ty.elem)
     if isinstance(ty, DictT):
         return has_unknown(ty.key) or has_unknown(ty.val)

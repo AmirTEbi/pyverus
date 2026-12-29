@@ -151,11 +151,11 @@ def proved(f, timeout, hard):
     s, second = make_solver(v.w.axioms, ms), None
     # what the change is most likely to break comes first
     for o in sorted(v.obs, key=lambda o: "postcondition" not in o.msg):
-        if check_one(o, s, v, ms, None):
+        if check_one(o, s, v, ms, None, explain=False):
             if o.nonlinear or not hard:
                 return False
             second = second or make_solver(v.w.axioms, ms, nonlinear=True)
-            if check_one(o, second, v, ms, None):
+            if check_one(o, second, v, ms, None, explain=False):
                 return False
     return True
 
@@ -215,6 +215,8 @@ def simple(ty):
         return ["[]"]
     if isinstance(ty, SetT):
         return ["set()"]
+    if isinstance(ty, (DequeT, CounterT)):
+        return ["deque()" if isinstance(ty, DequeT) else "Counter()"]
     if isinstance(ty, DictT):
         return ["{}"]
     if isinstance(ty, TupleT):
@@ -276,7 +278,16 @@ def changes(f):
             for e in [*near(f.ret, old), *simple(f.ret), *same]:
                 yield f"`{src(x)}` becomes `return {short(e)}`", x, edit(i, lambda y: setattr(y, "value", parse(e)))
 
-    # 3. drop a statement
+    # 3. also change a field that the contract may have forgotten
+    cut = len(f.body) - 1 if f.body and isinstance(f.body[-1], ast.Return) else len(f.body)
+    for p, t in f.params:
+        c = f.module.classes.get(t.name) if isinstance(t, ClassT) and p in f.modifies else None
+        for field, ty in c.fields if c and not c.frozen else []:
+            for e in [*near(ty, f"{p}.{field}"), *simple(ty)][:3]:
+                extra = f"{p}.{field} = {e}"
+                yield f"`{extra}` is added at the end", f.body[-1], with_body([*f.body[:cut], *ast.parse(extra).body, *f.body[cut:]])
+
+    # 4. drop a statement
     def lists(root):
         return [(x, name) for x in ast.walk(root) for name in ("body", "orelse", "finalbody") if isinstance(getattr(x, name, None), list) and getattr(x, name)]
 
@@ -289,7 +300,7 @@ def changes(f):
                 getattr(y, name)[b] = ast.Pass()
                 yield f"`{src(s)}` is removed", s, with_body(new.body)
 
-    # 4. small slips
+    # 5. small slips
     for i, x in enumerate(here):
         if isinstance(x, ast.Compare):
             for k, op in enumerate(x.ops):

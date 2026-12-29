@@ -60,23 +60,24 @@ pyverus audit solution.py                         # finds contracts that say too
 pyverus skill                                     # instructions to give to the LLM
 ```
 
-You write the contracts, the LLM writes the code and the proof. See [section 14 of the guide](docs/GUIDE.md#14-code-written-by-an-llm).
+You write the contracts, the LLM writes the code and the proof. See [section 15 of the guide](docs/GUIDE.md#15-code-written-by-an-llm).
 
 ## Read next
 
 - [docs/GUIDE.md](docs/GUIDE.md): a tutorial that assumes no background in verification.
-- [examples/](examples): eight files, from easy to hard.
+- [examples/](examples): nine files, from easy to hard.
 - [docs/DESIGN.md](docs/DESIGN.md): how it works, how it compares to Verus, and what you have to trust.
 
 ## What is supported
 
 | | |
 |---|---|
-| Types | `int`, `bool`, `str`, `None`, `list`, `dict`, `set`, fixed-size `tuple`, `@dataclass` (frozen or not), unions such as `A \| B \| None`, type parameters `[T]` |
-| Code | `if`, `while`, `for` (also `enumerate`, `zip`, `reversed`, `.items()`), `match`, `break`/`continue`/`else`, recursion, methods, list comprehensions with one `for`, `raise`, `try`/`except`/`else`/`finally`, `sorted`/`min`/`max` with `key=` |
-| Proofs | pre- and postconditions, loop invariants, termination, `@spec` functions, `@proof` lemmas, quantifiers, `old(...)`, `choose`, nonlinear arithmetic |
+| Types | `int`, `bool`, `str`, `None`, `list`, `dict`, `set`, fixed-size `tuple`, `@dataclass`, ordinary classes with `__init__`, `deque`, `Counter`, unions such as `A \| B \| None`, type parameters `[T]`. `Sequence`, `Iterable`, `Mapping` mean `list`, `list`, `dict` |
+| Code | `if`, `while`, `for` (also `enumerate`, `zip`, `reversed`, `.items()`), `match`, `break`/`continue`/`else`, recursion, methods, `@property`, `@staticmethod`, list comprehensions with one `for`, `raise`, `try`/`except`/`else`/`finally`, `sorted`/`min`/`max` with `key=` |
+| Standard library | parts of `math`, `bisect`, `heapq` and `random`, through contracts that are believed and tested, not proved |
+| Proofs | pre- and postconditions, `@rule` for facts that always hold for a class, loop invariants, termination, `@spec` functions, `@proof` lemmas, quantifiers, `old(...)`, `choose`, nonlinear arithmetic |
 
-**Not supported by `@verify`:** `float`, NumPy/pandas, inheritance, closures, generators, `async`, I/O, threads. pyverus rejects these with a message instead of guessing. Code that needs them can be put in a `@tested` function, whose contract is tested, or in a `@trusted` one, whose contract is simply believed.
+**Not supported by `@verify`:** `float`, NumPy/pandas, inheritance, generic classes, `Enum`, closures, generators, `async`, I/O, threads. pyverus rejects these with a message instead of guessing. Code that needs them can be put in a `@tested` function, whose contract is tested, or in a `@trusted` one, whose contract is simply believed.
 
 ## Development
 

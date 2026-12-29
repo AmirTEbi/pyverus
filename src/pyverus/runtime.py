@@ -6,6 +6,8 @@ program executes as if the annotations were not there.
 from __future__ import annotations
 
 import ast
+import collections
+import collections.abc
 import contextlib
 import functools
 import linecache
@@ -15,6 +17,7 @@ GHOST_STATEMENTS = {
     "requires", "ensures", "invariant", "decreases", "modifies", "raises",
     "assume", "reveal_with_fuel", "assert_nonlinear",
 }  # fmt: skip
+ABSTRACT = {collections.abc.Sequence: list, collections.abc.Iterable: list, collections.abc.Collection: list, collections.abc.Mapping: dict}
 GHOST_BLOCKS = {"prove", "ghost_block"}
 GHOST_VALUES = {"ghost", "choose"}
 GHOST_EXPRS = {"forall", "exists", "implies", "iff", "old", "permutation"}
@@ -197,6 +200,13 @@ def _fits(v, t):
         return type(v) is t
     if origin in (typing.Union, types.UnionType):
         return any(_fits(v, a) for a in args)
+    if origin in ABSTRACT:  # verified as a list or dict, so that is what it has to be
+        t = ABSTRACT[origin][args] if args else ABSTRACT[origin]
+        origin, args = typing.get_origin(t), typing.get_args(t)
+    if origin is collections.deque:
+        return type(v) is collections.deque and v.maxlen is None and all(_fits(x, args[0]) for x in v)
+    if origin is collections.Counter:
+        return type(v) is collections.Counter and all(_fits(k, args[0]) and type(n) is int for k, n in v.items())
     if origin in (list, set):
         return type(v) is origin and all(_fits(x, args[0]) for x in v)
     if origin is dict:
@@ -280,7 +290,7 @@ def _ghost_function(fn, mode):
 
     @functools.wraps(fn)
     def stub(*a, **k):
-        if mode == "spec" and _specs_run:
+        if mode in ("spec", "rule") and _specs_run:
             if not body:
                 body.append(_erase(fn)[0])
             return body[0](*a, **k)
@@ -293,6 +303,11 @@ def _ghost_function(fn, mode):
 def spec(fn):
     """Marks a mathematical function, usable only in specifications."""
     return _ghost_function(fn, "spec")
+
+
+def rule(fn):
+    """Marks a condition that holds for every object of a class whenever a function starts or ends."""
+    return _ghost_function(fn, "rule")
 
 
 def proof(fn):
