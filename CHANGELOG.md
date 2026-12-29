@@ -2,6 +2,11 @@
 
 Versions follow [semantic versioning](https://semver.org). Before 1.0, a new minor version may change what is accepted. A fix for accepting a *wrong* program is always listed under **Soundness**.
 
+## 0.7.1 - 2026-12-29
+
+### Soundness
+- `@verify` on a method of an unsupported class (for example one that is not a `@dataclass`), on a nested or `async` function, inside an `if`, or written as `@pyverus.verify`, was skipped without a message and the run could end with "0 errors". These are now errors. `--no-cheating` already refused ordinary classes.
+
 ## 0.7.0 - 2026-12-29
 
 ### Added

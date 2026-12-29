@@ -192,3 +192,26 @@ def test_function_with_a_bad_signature_is_not_listed_as_ok(tmp_path):
     p.write_text(HEADER + "@verify\ndef f(x: float) -> int:\n    return 0\n")
     r = run("-m", "pyverus.cli", "check", "-v", p)
     assert r.returncode == 1 and "ok" not in r.stdout.split() and "0 verified, 1 errors" in r.stdout
+
+
+BAD = "def f(self) -> int:\n    ensures(lambda r: r == 1)\n    return 2\n"
+ind = lambda s: textwrap.indent(s, "    ")
+
+
+@pytest.mark.parametrize("code", [
+    "class A:\n" + ind("@verify\n" + BAD),
+    "class A:\n    def __init__(self) -> None:\n        self.n = 0\n" + ind("@verify\n" + BAD),
+    "class B:\n    pass\n@dataclass\nclass A(B):\n" + ind("@verify\n" + BAD),
+    "@dataclass\nclass A:\n    x: int\n    class C:\n" + ind(ind("@verify\n" + BAD)),
+    "if True:\n" + ind("@verify\n" + BAD.replace("self", "")),
+    "def outer() -> None:\n" + ind("@verify\n" + BAD.replace("self", "")),
+    "@verify\nasync " + BAD.replace("self", ""),
+    "import pyverus\n@pyverus.verify\n" + BAD.replace("self", ""),
+    "import pyverus as pv\n@pv.verify(partial=True)\n" + BAD.replace("self", ""),
+    "@verify\nclass A:\n    pass\n",
+])  # fmt: skip
+def test_nothing_is_skipped_silently(code, tmp_path):
+    p = tmp_path / "s.py"
+    p.write_text(HEADER + code)
+    r = run("-m", "pyverus.cli", "check", p)
+    assert r.returncode == 1 and ("is not checked" in r.stdout or "not accepted" in r.stdout), r.stdout + r.stderr

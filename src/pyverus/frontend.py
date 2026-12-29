@@ -201,6 +201,29 @@ class Module:
                     self.scope[s.name] = Opaque("its definition has an error")
             elif self._decorated(s):
                 self.errors.append(Unsupported(s, self.scope[s.name].why))
+        self._skipped()
+
+    def _skipped(self):
+        """Nothing that asks to be verified may be left out silently."""
+        seen = {id(f.node) for f in self.functions} | {id(e.node) for e in self.errors}
+        whole = {(a.asname or a.name) for n in ast.walk(self.tree) if isinstance(n, ast.Import) for a in n.names if a.name == "pyverus"}
+        marks = ("verify", "spec", "proof", "trusted")
+        owner = {id(b): c for c in ast.walk(self.tree) if isinstance(c, ast.ClassDef) for b in c.body}
+        for n in ast.walk(self.tree):
+            if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) or id(n) in seen:
+                continue
+            for d in n.decorator_list:
+                f = d.func if isinstance(d, ast.Call) else d
+                if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in whole and f.attr in marks:
+                    self.errors.append(Unsupported(n, f"{n.name} is not checked: write `from pyverus import *` and @{f.attr}"))
+                elif self._deco(d)[0] in marks:
+                    c = owner.get(id(n))
+                    if c is not None and id(c) in seen:
+                        break  # the error about its class says enough
+                    x = self.scope.get(c.name) if c else None
+                    why = f"class {c.name} is not supported: {x.why}" if isinstance(x, Opaque) else "only functions at the top level of a file and methods of top-level classes can be verified"
+                    self.errors.append(Unsupported(n, f"{n.name} is not checked: {why}"))
+                    break
 
     def _decorated(self, s):
         return any(self._deco(d)[0] in ("verify", "spec", "proof", "trusted") for d in s.decorator_list)
